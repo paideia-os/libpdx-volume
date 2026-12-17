@@ -394,6 +394,23 @@ Full contracts in each module's own header + `design/architecture.md`
   elevate_channel_slot, out_slot)` — 3-arg elevate-aware form; body
   stubs pending kernel-side mint syscall + libpdx-elevate link.
 
+==== V1.2.0 API additions (index)
+Full contracts in each module's own header. Every symbol below is additive.
+
+- **`src/mount_table.pdx`** — `mount_table_find_by_path(path_ptr,
+  path_len, snapshot_ptr, row_count, out_mount_id_ptr)`: normalises and
+  BLAKE3-hashes the path, then returns the first live, stamped 72-byte
+  row whose hash matches. Not reentrant.
+- **`src/mount_table_normalise_path.pdx`** (new) —
+  `mount_table_normalise_path(src_ptr, src_len, out_ptr, out_cap,
+  out_len_ptr)`: collapses `//`, strips a trailing `/` but keeps root.
+- **`src/mount_table_snapshot.pdx`** — `mte_get/set_mountpoint_path_hash`
+  over the 32-byte hash at +40 of a `MTE_SUMMARY_BYTES_V2` row.
+- **`src/pdxb_block_meta.pdx`** (new) — paired-metadata record codec per
+  `design/pdxfs/block-crypto-contract.md` §5 (paideia-os repo).
+- **`src/pdxb_superblock.pdx`** — `pdxb_sb_get/set_epoch_counter`,
+  `_meta_region_lba_start`, `_meta_block_count`.
+
 ==== QUOTAS
 The quota subsystem exposes two on-wire layouts that a caller MUST
 NOT confuse. Both `pdxb_quota_check` and `pdxb_quota_commit` (v1.1.1,
