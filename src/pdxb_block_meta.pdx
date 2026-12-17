@@ -1,0 +1,449 @@
+// PdxbBlockMeta: paired-metadata record codec (block-crypto-contract.md §5.1-§5.4;
+// design/pdxfs/block-meta-record-codec.md for decisions the contract leaves open).
+// paideia-os#2730, #2734.
+//
+// Record: nonce[12]@+0, tag[16]@+12, flags@+28, reserved[3]@+29; 128 records per metadata block,
+// region at the data-region tail. Pure in-memory codec; no WAL or cap-invoke path here.
+//
+// Address formulae return PDXB_BMETA_LBA_INVALID (not a 0x0C0x status) because 0 is a legal
+// offset and block count. Pack/unpack/wal_pair return LPV_BMETA_* statuses.
+// is_free/is_writing answer 1 for a NULL record (fail-closed: unreadable == free/mid-write).
+// mov_b does not zero-extend in paideia-as: every byte load here is preceded by xor of the full register.
+
+module PdxbBlockMeta = structure {
+
+  // ==========================================================================
+  // SECTION 1 — record layout constants (contract §5.1, verbatim).
+  // ==========================================================================
+
+  pub let PDXB_BMETA_RECORD_BYTES      : u64 = 32
+  pub let PDXB_BMETA_RECORDS_PER_BLOCK : u64 = 128
+  pub let PDXB_BMETA_BLOCK_BYTES       : u64 = 4096   // 128 * 32, exact
+
+  pub let PDXB_BMETA_OFF_NONCE    : u64 = 0
+  pub let PDXB_BMETA_OFF_TAG      : u64 = 12
+  pub let PDXB_BMETA_OFF_FLAGS    : u64 = 28
+  pub let PDXB_BMETA_OFF_RESERVED : u64 = 29
+
+  pub let PDXB_BMETA_NONCE_BYTES    : u64 = 12
+  pub let PDXB_BMETA_TAG_BYTES      : u64 = 16
+  pub let PDXB_BMETA_RESERVED_BYTES : u64 = 3
+
+  // Flag bits (contract §5.1).  Bits 2..7 are RESERVED and must be
+  // zero; _record_pack refuses a flags argument with any of them set.
+  pub let META_FLAG_FREE    : u64 = 0x01
+  pub let META_FLAG_WRITING : u64 = 0x02
+
+  // ==========================================================================
+  // SECTION 2 — status codes.
+  //
+  // Band 0x0C00..0x0CFF (pack, unpack, wal_pair).
+  // ==========================================================================
+
+  pub let LPV_BMETA_OK                  : u64 = 0
+  pub let LPV_BMETA_ERR_NULL_PTR        : u64 = 0x0C01
+  pub let LPV_BMETA_ERR_LBA_RANGE       : u64 = 0x0C02
+  pub let LPV_BMETA_ERR_BAD_FLAGS       : u64 = 0x0C03
+  pub let LPV_BMETA_ERR_OUT_OF_REGION   : u64 = 0x0C04
+
+  // Out-of-band sentinel for the four address-computing entry points,
+  // whose legal return range includes 0.  See the module header's
+  // "Two distinct return conventions" block.
+  pub let PDXB_BMETA_LBA_INVALID : u64 = 0xFFFFFFFFFFFFFFFF
+
+  // The §4.2 nonce birthday-bound ceiling, mirrored here so the
+  // address formulae refuse exactly the LBAs pdxb_block_encrypt
+  // refuses (it answers LPV_CRYPTO_ERR_LBA_EXHAUSTED = 0x0908).
+  // Staged in code as `mov rN, 1; shl rN, 48` — it does not fit imm32.
+  pub let PDXB_BMETA_LBA_CEILING_SHIFT : u64 = 48
+
+  // ==========================================================================
+  // SECTION 3 — §5.2 address formulae.
+  // ==========================================================================
+
+  // pdxb_block_meta_record_block_for(blk_lba, data_region_lba_start,
+  //                                  meta_region_lba_start) -> u64
+  //   rdi = blk_lba
+  //   rsi = data_region_lba_start
+  //   rdx = meta_region_lba_start
+  //   rax = the metadata block's LBA, or PDXB_BMETA_LBA_INVALID.
+  pub let pdxb_block_meta_record_block_for : (u64, u64, u64) -> u64 !{} @{} =
+    fn (blk_lba: u64) (data_region_lba_start: u64) (meta_region_lba_start: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "contract §5.2 metadata-block LBA formula; pure leaf. Refuses a zero or >=2^48 meta start, blk_lba below the data region, and blk_lba >=2^48 with PDXB_BMETA_LBA_INVALID.",
+      block: {
+        // Gate 1: meta_region_lba_start must be nonzero.
+        cmp rdx, 0;
+        je pdxb_bm_rbf_invalid;
+        mov rax, 1;
+        shl rax, 48;
+        cmp rdx, rax;
+        jae pdxb_bm_rbf_invalid;     // add below must not wrap
+
+        // Gate 2: blk_lba must be at or above the data region start.
+        cmp rdi, rsi;
+        jb pdxb_bm_rbf_invalid;
+
+        // Gate 3: §4.2 blk_lba < 2^48 ceiling.
+        mov rax, 1;
+        shl rax, 48;
+        cmp rdi, rax;
+        jae pdxb_bm_rbf_invalid;
+
+        // meta_region_lba_start + (blk_lba - data_region_lba_start) / 128
+        mov rax, rdi;
+        sub rax, rsi;
+        shr rax, 7;
+        add rax, rdx;
+        ret;
+
+      pdxb_bm_rbf_invalid:
+        mov rax, 0xFFFFFFFFFFFFFFFF;     // PDXB_BMETA_LBA_INVALID
+        ret;
+      }
+    }
+
+  // pdxb_block_meta_record_offset_for(blk_lba, data_region_lba_start) -> u64
+  //   rdi = blk_lba
+  //   rsi = data_region_lba_start
+  //   rax = the record's byte offset inside its metadata block
+  //         (0, 32, 64, ... 4064), or PDXB_BMETA_LBA_INVALID.
+  pub let pdxb_block_meta_record_offset_for : (u64, u64) -> u64 !{} @{} =
+    fn (blk_lba: u64) (data_region_lba_start: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "contract §5.2 in-block byte offset ((lba-start)%128)*32; pure leaf. Refuses below-region and >=2^48 LBAs with PDXB_BMETA_LBA_INVALID.",
+      block: {
+        // Gate 1: blk_lba must be at or above the data region start.
+        cmp rdi, rsi;
+        jb pdxb_bm_rof_invalid;
+
+        // Gate 2: §4.2 blk_lba < 2^48 ceiling.
+        mov rax, 1;
+        shl rax, 48;
+        cmp rdi, rax;
+        jae pdxb_bm_rof_invalid;
+
+        // ((blk_lba - data_region_lba_start) % 128) * 32
+        mov rax, rdi;
+        sub rax, rsi;
+        and rax, 0x7F;                   // % 128 (positive imm8)
+        shl rax, 5;                      // * 32
+        ret;
+
+      pdxb_bm_rof_invalid:
+        mov rax, 0xFFFFFFFFFFFFFFFF;     // PDXB_BMETA_LBA_INVALID
+        ret;
+      }
+    }
+
+  // pdxb_block_meta_region_block_count(data_region_lba_count) -> u64
+  //   rdi = data_region_lba_count
+  //   rax = ceil(data_region_lba_count / 128), or
+  //         PDXB_BMETA_LBA_INVALID if the count is out of range.
+  //
+  // This is §5.2's `meta_block_count = ceil(data_region_lba_count /
+  // 128)` -- the value mkfs stamps into the superblock's +284 anchor.
+  // ADDITIVE beyond paideia-os#2730's own deliverable list: #2730 asks
+  // for the two per-block formulae, and this is the region-sizing
+  // formula from the same §5.2 paragraph that mkfs needs in order to
+  // compute what it writes into +284.
+  pub let pdxb_block_meta_region_block_count : (u64) -> u64 !{} @{} =
+    fn (data_region_lba_count: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "contract §5.2 ceil(n/128) via (n+127)>>7; pure leaf. Refuses n above 2^48 so the add cannot wrap.",
+      block: {
+        // §4.2-aligned ceiling, inclusive (see justification).
+        mov rax, 1;
+        shl rax, 48;
+        cmp rdi, rax;
+        ja pdxb_bm_rbc_invalid;
+
+        // ceil(n / 128)
+        mov rax, rdi;
+        add rax, 127;
+        shr rax, 7;
+        ret;
+
+      pdxb_bm_rbc_invalid:
+        mov rax, 0xFFFFFFFFFFFFFFFF;     // PDXB_BMETA_LBA_INVALID
+        ret;
+      }
+    }
+
+  // block_for_checked(blk_lba, data_start, meta_start, meta_block_count): block_for plus the
+  // superblock +284 bound, refusing a record index past the provisioned metadata region.
+  pub let pdxb_block_meta_record_block_for_checked : (u64, u64, u64, u64) -> u64 !{} @{} =
+    fn (blk_lba: u64) (data_region_lba_start: u64) (meta_region_lba_start: u64) (meta_block_count: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "block_for plus a refusal when the record index is >= meta_block_count (superblock +284 anchor); pure leaf.",
+      block: {
+        // Gate 1: meta_region_lba_start must be nonzero.
+        cmp rdx, 0;
+        je pdxb_bm_rbfc_invalid;
+        mov rax, 1;
+        shl rax, 48;
+        cmp rdx, rax;
+        jae pdxb_bm_rbfc_invalid;    // add below must not wrap
+
+        // Gate 2: blk_lba must be at or above the data region start.
+        cmp rdi, rsi;
+        jb pdxb_bm_rbfc_invalid;
+
+        // Gate 3: §4.2 blk_lba < 2^48 ceiling.
+        mov rax, 1;
+        shl rax, 48;
+        cmp rdi, rax;
+        jae pdxb_bm_rbfc_invalid;
+
+        // index = (blk_lba - data_region_lba_start) / 128
+        mov rax, rdi;
+        sub rax, rsi;
+        shr rax, 7;
+
+        // Gate 4: index must be inside the provisioned metadata region.
+        cmp rax, rcx;
+        jae pdxb_bm_rbfc_invalid;
+
+        add rax, rdx;
+        ret;
+
+      pdxb_bm_rbfc_invalid:
+        mov rax, 0xFFFFFFFFFFFFFFFF;     // PDXB_BMETA_LBA_INVALID
+        ret;
+      }
+    }
+
+  // ==========================================================================
+  // SECTION 4 — record pack / unpack (contract §5.1).
+  // ==========================================================================
+
+  // pdxb_block_meta_record_pack(nonce_ptr, tag_ptr, flags_in, out_ptr) -> u64
+  //   rdi = nonce_ptr  (12 bytes read)
+  //   rsi = tag_ptr    (16 bytes read)
+  //   rdx = flags_in   (only bits 0..1 may be set)
+  //   rcx = out_ptr    (32 bytes written)
+  //   rax = LPV_BMETA_OK, _ERR_NULL_PTR or _ERR_BAD_FLAGS.
+  pub let pdxb_block_meta_record_pack : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (nonce_ptr: u64) (tag_ptr: u64) (flags_in: u64) (out_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Writes a 32-byte record; every gate (NULL, flags bits 2..7) precedes the first store so failure leaves out_ptr untouched. The +28 dword store zeroes reserved[3], then mov_b sets flags.",
+      block: {
+        // --- Pointer gates (no store happens before all three pass). ---
+        cmp rdi, 0;
+        je pdxb_bm_pk_null;
+        cmp rsi, 0;
+        je pdxb_bm_pk_null;
+        cmp rcx, 0;
+        je pdxb_bm_pk_null;
+
+        // --- Reserved-flag-bit gate: bits 2..63 must all be clear. ---
+        mov rax, rdx;
+        shr rax, 2;
+        cmp rax, 0;
+        jne pdxb_bm_pk_bad_flags;
+
+        // --- nonce[12] -> out[+0 .. +12) ---
+        mov rax, [rdi + 0];
+        mov [rcx + 0], rax;
+        mov_d rax, [rdi + 8];
+        mov_d [rcx + 8], rax;
+
+        // --- tag[16] -> out[+12 .. +28) ---
+        mov rax, [rsi + 0];
+        mov [rcx + 12], rax;
+        mov rax, [rsi + 8];
+        mov [rcx + 20], rax;
+
+        // --- flags + reserved -> out[+28 .. +32) ---
+        // Zero the whole 4-byte tail first (clears reserved[3]), then
+        // stamp the validated flag byte over its low byte.
+        xor rax, rax;
+        mov_d [rcx + 28], rax;
+        mov_b [rcx + 28], rdx;
+
+        xor rax, rax;                    // LPV_BMETA_OK
+        ret;
+
+      pdxb_bm_pk_null:
+        mov rax, 0x0C01;                 // LPV_BMETA_ERR_NULL_PTR
+        ret;
+
+      pdxb_bm_pk_bad_flags:
+        mov rax, 0x0C03;                 // LPV_BMETA_ERR_BAD_FLAGS
+        ret;
+      }
+    }
+
+  // pdxb_block_meta_record_unpack(rec_ptr, out_nonce_ptr,
+  //                               out_tag_ptr, out_flags_ptr) -> u64
+  //   rdi = rec_ptr        (32 bytes read)
+  //   rsi = out_nonce_ptr  (12 bytes written)
+  //   rdx = out_tag_ptr    (16 bytes written)
+  //   rcx = out_flags_ptr  (one u64 written, zero-extended from the
+  //                         record's flag BYTE)
+  //   rax = LPV_BMETA_OK or LPV_BMETA_ERR_NULL_PTR.
+  //
+  // `rec_ptr`, not `record_ptr`: `record` is a paideia-as RESERVED WORD
+  // and a parameter named `record` does not parse (P0100).
+  pub let pdxb_block_meta_record_unpack : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (rec_ptr: u64) (out_nonce_ptr: u64) (out_tag_ptr: u64) (out_flags_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Reads a 32-byte record into nonce/tag/flags out-slots; NULL gates precede any store. xor before mov_b because mov_b leaves rax[63:8] intact.",
+      block: {
+        // --- Pointer gates (no store happens before all four pass). ---
+        cmp rdi, 0;
+        je pdxb_bm_up_null;
+        cmp rsi, 0;
+        je pdxb_bm_up_null;
+        cmp rdx, 0;
+        je pdxb_bm_up_null;
+        cmp rcx, 0;
+        je pdxb_bm_up_null;
+
+        // --- rec[+0 .. +12) -> nonce[12] ---
+        mov rax, [rdi + 0];
+        mov [rsi + 0], rax;
+        mov_d rax, [rdi + 8];
+        mov_d [rsi + 8], rax;
+
+        // --- rec[+12 .. +28) -> tag[16] ---
+        mov rax, [rdi + 12];
+        mov [rdx + 0], rax;
+        mov rax, [rdi + 20];
+        mov [rdx + 8], rax;
+
+        // --- rec[+28] -> *out_flags_ptr (u64, zero-extended) ---
+        // `xor rax, rax` FIRST: paideia-as 0.37.0 emits mov_b as a bare
+        // 8-bit `mov %al, m8` load, which does NOT clear rax[63:8].
+        // Without this, the tag qword just loaded into rax would leak
+        // into the caller's flags slot. Verified by disassembly.
+        xor rax, rax;
+        mov_b rax, [rdi + 28];
+        mov [rcx + 0], rax;
+
+        xor rax, rax;                    // LPV_BMETA_OK
+        ret;
+
+      pdxb_bm_up_null:
+        mov rax, 0x0C01;                 // LPV_BMETA_ERR_NULL_PTR
+        ret;
+      }
+    }
+
+  // ==========================================================================
+  // SECTION 5 — flag predicates (contract §4.3 defence #1, §5.4).
+  // ==========================================================================
+
+  // pdxb_block_meta_record_is_free(rec_ptr) -> u64
+  //   rdi = rec_ptr
+  //   rax = 1 if the record carries META_FLAG_FREE *or* rec_ptr is
+  //         NULL, else 0.
+  //
+  // Fail-closed by construction: a caller that could not fetch the
+  // metadata block hands this a NULL and gets "free", which §4.3
+  // defence #1 requires it to turn into LPV_CRYPTO_ERR_TAG_MISMATCH
+  // (0x0904) rather than an attempted decrypt.
+  pub let pdxb_block_meta_record_is_free : (u64) -> u64 !{mem} @{} =
+    fn (rec_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "contract §4.3 defence 1 predicate: META_FLAG_FREE bit, 1 for a NULL record (fail-closed). xor before mov_b.",
+      block: {
+        cmp rdi, 0;
+        je pdxb_bm_isf_absent;
+
+        xor rax, rax;                    // mov_b does NOT zero-extend
+        mov_b rax, [rdi + 28];
+        and rax, 1;                      // META_FLAG_FREE
+        ret;
+
+      pdxb_bm_isf_absent:
+        mov rax, 1;                      // absent == free (fail-closed)
+        ret;
+      }
+    }
+
+  // pdxb_block_meta_record_is_writing(rec_ptr) -> u64
+  //   rdi = rec_ptr
+  //   rax = 1 if the record carries META_FLAG_WRITING *or* rec_ptr is
+  //         NULL, else 0.
+  //
+  // META_FLAG_WRITING is the in-record half of the §5.4 torn-write
+  // discipline: a writer stamps it before the data-block write and
+  // clears it once the metadata RMW commits, so a record still
+  // carrying it after a crash marks a transaction the WAL must replay
+  // or discard.  NULL answers 1 for the same fail-closed reason
+  // _is_free does.
+  pub let pdxb_block_meta_record_is_writing : (u64) -> u64 !{mem} @{} =
+    fn (rec_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "META_FLAG_WRITING bit (§5.4 torn-write marker), 1 for a NULL record (fail-closed). xor before mov_b.",
+      block: {
+        cmp rdi, 0;
+        je pdxb_bm_isw_absent;
+
+        xor rax, rax;                    // mov_b does NOT zero-extend
+        mov_b rax, [rdi + 28];
+        shr rax, 1;
+        and rax, 1;                      // META_FLAG_WRITING
+        ret;
+
+      pdxb_bm_isw_absent:
+        mov rax, 1;                      // absent == mid-write (fail-closed)
+        ret;
+      }
+    }
+
+  // ==========================================================================
+  // SECTION 6 — the §5.4 WAL transaction pair.
+  // ==========================================================================
+
+  // wal_pair(blk_lba, data_start, meta_start, out_pair_ptr): writes {data LBA, metadata LBA}
+  // to out_pair_ptr from ONE §5.2 evaluation, so the pair a WAL transaction covers cannot skew.
+  // The WAL enlistment itself is PFS-11 kernel scope.
+  pub let pdxb_block_meta_record_wal_pair : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (blk_lba: u64) (data_region_lba_start: u64) (meta_region_lba_start: u64) (out_pair_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Emits {blk_lba, block_for(..)} to out_pair_ptr. rbx/r12 hold out_pair_ptr/blk_lba across the call; r13 only restores 16-byte alignment. No store on failure.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;                        // alignment spacer only, never read
+
+        cmp rcx, 0;
+        je pdxb_bm_wp_null;
+
+        mov rbx, rcx;                    // out_pair_ptr survives the call
+        mov r12, rdi;                    // blk_lba survives the call
+
+        // rdi/rsi/rdx are already _record_block_for's arguments.
+        call pdxb_block_meta_record_block_for;
+
+        mov r10, 0xFFFFFFFFFFFFFFFF;     // PDXB_BMETA_LBA_INVALID
+        cmp rax, r10;
+        je pdxb_bm_wp_range;
+
+        mov [rbx + 0], r12;              // data block LBA
+        mov [rbx + 8], rax;              // metadata block LBA
+
+        xor rax, rax;                    // LPV_BMETA_OK
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+
+      pdxb_bm_wp_null:
+        mov rax, 0x0C01;                 // LPV_BMETA_ERR_NULL_PTR
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+
+      pdxb_bm_wp_range:
+        mov rax, 0x0C02;                 // LPV_BMETA_ERR_LBA_RANGE
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      }
+    }
+}

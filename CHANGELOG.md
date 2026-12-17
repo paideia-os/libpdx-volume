@@ -1,5 +1,18 @@
 # libpdx-volume — CHANGELOG
 
+## 1.2.0 (PFS-03 #2570, PFS-05-IMPL #2730, PFS-14b #2734)
+
+### Added
+
+- `MountTable::mount_table_find_by_path`, `MountTableNormalisePath::mount_table_normalise_path` (new module), `MountTableSnapshot::mte_get/set_mountpoint_path_hash`, `MTE_SUMMARY_BYTES_V2` (72). `MTE_SUMMARY_BYTES` stays 40.
+- `LPV_MTR_ERR_NOT_FOUND/PATH_TOO_LONG/BAD_PATH/HASH_FAIL` (3..6) with `LPV_E_MTR_*` aliases 0x0203..0x0206.
+- `PdxbBlockMeta` (`src/pdxb_block_meta.pdx`): contract section 5.1-5.4 record codec, address formulae, flag predicates, WAL pair; band 0x0C00 `LPV_BMETA_*`.
+- `pdxb_sb_get/set_epoch_counter` (+268), `_meta_region_lba_start` (+276), `_meta_block_count` (+284). No wire-format bump; all three are inside the signed range.
+
+### Fixed
+
+- `xor` before `mov_b` loads in `pdxb_quota.pdx` (two) and `vol_snapshot.pdx`; `mov_b` leaves the upper register bits intact.
+
 ## 1.1.10 — 2026-10-13 (PFS-14 / paideia-os#2732: pdxb_block_encrypt / _decrypt real bodies)
 
 **Patch bump — additive and signature-widening (the four-arg stub

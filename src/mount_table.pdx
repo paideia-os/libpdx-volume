@@ -79,6 +79,25 @@ module MountTable = structure {
   pub let LPV_MTR_ERR_BAD_MAGIC  : u64 = 1   // header0 kind field != 0x1A5
   pub let LPV_MTR_ERR_ROW_DEAD   : u64 = 2   // header0 in_use byte == 0
 
+  // Codes 3..6 continue the legacy small-integer idiom; 4 and 5 mirror LPV_MTNP_ERR_* so a
+  // normaliser status propagates unchanged. Banded aliases live in lpv_errors.pdx.
+  pub let LPV_MTR_ERR_NOT_FOUND     : u64 = 3   // no live row's hash matched
+  pub let LPV_MTR_ERR_PATH_TOO_LONG : u64 = 4   // mirrors LPV_MTNP_ERR_PATH_TOO_LONG
+  pub let LPV_MTR_ERR_BAD_PATH      : u64 = 5   // mirrors LPV_MTNP_ERR_BAD_PATH
+  pub let LPV_MTR_ERR_HASH_FAIL     : u64 = 6   // paideia_crypto_blake3_hash refused
+
+  // Extended 72-byte row geometry, mirrored from mount_table_snapshot.pdx (change both together):
+  // +0..+39 the v1.0.0 fields, +40 mountpoint_path_hash[32].
+  pub let LPV_MTF_ROW_OFF_FLAGS     : u64 = 24
+  pub let LPV_MTF_ROW_OFF_PATH_HASH : u64 = 40
+  pub let LPV_MTF_PATH_HASH_BYTES   : u64 = 32
+  pub let LPV_MTF_ROW_BYTES         : u64 = 72    // MTE_SUMMARY_BYTES_V2
+  pub let LPV_MTF_MOUNT_FLAG_VALID  : u64 = 0x01  // mount.pdx flags bit0
+
+  // Longest path mount_table_find_by_path's own normalisation scratch
+  // accepts. Mirrors MountTableNormalisePath::LPV_MTNP_PATH_MAX.
+  pub let LPV_MTF_PATH_MAX : u64 = 1024
+
   // ==========================================================================
   // MountTableRow — in-memory decoded struct this parser writes to
   // out_ptr. 7 u64-aligned slots, 56 bytes. Field order mirrors the
@@ -247,5 +266,124 @@ module MountTable = structure {
       effects: {mem}, capabilities: {},
       justification: "libpdx-volume.M1-003 (#18): accessor for MTR_OFF_TABLE_ROW_ADDR (+48).",
       block: { mov rax, [rdi + 48]; ret; }
+    }
+
+  // mount_table_find_by_path(path_ptr, path_len, snapshot_ptr, row_count, out_mount_id_ptr) -> u64
+  //   Normalise, BLAKE3 the path, scan row_count 72-byte rows for a live (flags bit0), stamped
+  //   (non-zero band) row whose full 32-byte digest matches; *out_mount_id_ptr = row index.
+  //   LPV_MTR_OK, _NOT_FOUND, or a propagated _PATH_TOO_LONG/_BAD_PATH/_HASH_FAIL.
+  //   *out_mount_id_ptr is written only on OK. Not reentrant (module-level scratch).
+  // The no-match answer is a status because index 0 is a legal mount_id.
+
+  // --- .bss scratch. See "NOT REENTRANT" above. ---
+  // 1025 bytes = LPV_MTF_PATH_MAX (1024) + the NUL
+  // mount_table_normalise_path always writes.
+  pub let mut lpv_mtf_norm_buf     : [u8; 1025] = uninit @align(8)
+  pub let mut lpv_mtf_norm_len     : u64        = uninit @align(8)
+  pub let mut lpv_mtf_hash_scratch : [u8; 32]   = uninit @align(8)
+
+  pub let mount_table_find_by_path : (u64, u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (path_ptr: u64) (path_len: u64) (snapshot_ptr: u64) (row_count: u64) (out_mount_id_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Normalise then hash (status of both checked), then scan rows gated on liveness, a stamped band, and a full 32-byte compare. rbx/r12/r13 hold snapshot, row_count and out ptr across the calls; three pushes align rsp.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+
+        mov rbx, rdx;                    // snapshot_ptr
+        mov r12, rcx;                    // row_count
+        mov r13, r8;                     // out_mount_id_ptr
+
+        // ---- Step 1: normalise the caller's path (G4). ----
+        // rdi = path_ptr, rsi = path_len already in place.
+        lea rdx, [rip + lpv_mtf_norm_buf];
+        mov rcx, 1025;                   // LPV_MTF_PATH_MAX + NUL
+        lea r8,  [rip + lpv_mtf_norm_len];
+        call mount_table_normalise_path;
+        cmp rax, 0;
+        jne lpv_mtf_ret;                 // propagate 4 / 5 verbatim
+
+        // ---- Step 2: BLAKE3-256 over the normalised path. ----
+        lea rdi, [rip + lpv_mtf_norm_buf];
+        lea r11, [rip + lpv_mtf_norm_len];
+        mov rsi, [r11 + 0];              // normalised length, NUL excluded
+        lea rdx, [rip + lpv_mtf_hash_scratch];
+        call paideia_crypto_blake3_hash;
+        cmp rax, 0;
+        jne lpv_mtf_hash_fail;
+
+        // ---- Step 3: bounded scan over row_count rows. ----
+        xor r9, r9;                      // i = 0
+      lpv_mtf_scan:
+        cmp r9, r12;
+        jae lpv_mtf_not_found;
+
+        imul r10, r9, 72;                // LPV_MTF_ROW_BYTES
+        add  r10, rbx;                   // r10 = &snapshot[i]
+
+        // G2: skip rows whose VALID flag is clear.
+        mov rax, [r10 + 24];             // LPV_MTF_ROW_OFF_FLAGS
+        and rax, 1;                      // LPV_MTF_MOUNT_FLAG_VALID
+        cmp rax, 0;
+        je  lpv_mtf_next;
+
+        // G3: skip rows whose 32-byte hash band was never stamped.
+        mov rax, [r10 + 40];
+        mov rcx, [r10 + 48];
+        or  rax, rcx;
+        mov rcx, [r10 + 56];
+        or  rax, rcx;
+        mov rcx, [r10 + 64];
+        or  rax, rcx;
+        cmp rax, 0;
+        je  lpv_mtf_next;
+
+        // G1: FULL 32-byte compare -- all four qwords, no shortcut.
+        lea r11, [rip + lpv_mtf_hash_scratch];
+
+        mov rax, [r11 + 0];
+        mov rcx, [r10 + 40];
+        cmp rax, rcx;
+        jne lpv_mtf_next;
+
+        mov rax, [r11 + 8];
+        mov rcx, [r10 + 48];
+        cmp rax, rcx;
+        jne lpv_mtf_next;
+
+        mov rax, [r11 + 16];
+        mov rcx, [r10 + 56];
+        cmp rax, rcx;
+        jne lpv_mtf_next;
+
+        mov rax, [r11 + 24];
+        mov rcx, [r10 + 64];
+        cmp rax, rcx;
+        jne lpv_mtf_next;
+
+        // Match: the row index IS the mount_id (see header).
+        mov [r13 + 0], r9;
+        xor rax, rax;                    // LPV_MTR_OK
+        jmp lpv_mtf_ret;
+
+      lpv_mtf_next:
+        add r9, 1;
+        jmp lpv_mtf_scan;
+
+      lpv_mtf_not_found:
+        mov rax, 3;                      // LPV_MTR_ERR_NOT_FOUND
+        jmp lpv_mtf_ret;
+
+      lpv_mtf_hash_fail:
+        mov rax, 6;                      // LPV_MTR_ERR_HASH_FAIL
+        jmp lpv_mtf_ret;
+
+      lpv_mtf_ret:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      }
     }
 }

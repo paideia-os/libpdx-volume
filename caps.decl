@@ -144,3 +144,5 @@
 # syscalls in the own call graph" discipline (design/architecture.md
 # §7). The KIND surfaces above are TYPED against, not INVOKED against,
 # in this landing.
+
+# v1.2.0: pdxb_block_meta, the pdxb_sb_{get,set}_{epoch_counter,meta_region_lba_start,meta_block_count} accessors, mount_table_find_by_path, mount_table_normalise_path and the path-hash accessors need no capability. Error band 0x0C00 (LPV_BMETA_*) is declared in lpv_errors.pdx.

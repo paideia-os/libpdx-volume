@@ -1,0 +1,745 @@
+// tests/test_pdxb_block_meta.pdx: pdxb_block_meta codec (block-crypto-contract.md 5.1-5.4) and the
+// three superblock anchor accessors. All functions are pure, so no mock gate.
+// Returns 0 on pass, else the ordinal of the first failing case (C1..C35, see the comment on each).
+// Full-width compares matter: mov_b does not zero-extend (C20), and INVALID is staged as
+// 0xFFFFFFFFFFFFFFFF, never xor, since 0 is a legal LBA and offset.
+// rbx is pushed once only to align rsp for the nested calls; no value is held across a call.
+
+module TestPdxbBlockMeta = structure {
+
+  // --- Status-code echoes (this repo declares no cross-module import). ---
+  pub let TPBM_OK                : u64 = 0
+  pub let TPBM_ERR_NULL_PTR      : u64 = 0x0C01
+  pub let TPBM_ERR_LBA_RANGE     : u64 = 0x0C02
+  pub let TPBM_ERR_BAD_FLAGS     : u64 = 0x0C03
+  pub let TPBM_META_FLAG_FREE    : u64 = 0x01
+  pub let TPBM_META_FLAG_WRITING : u64 = 0x02
+
+  // --- Fixtures. 16 bytes for the 12-byte nonce keeps every slot
+  // --- qword-aligned; only [0, 12) is ever read by the codec. ---
+  pub let mut tpbm_nonce     : [u8; 16] = uninit @align(8)
+  pub let mut tpbm_tag       : [u8; 16] = uninit @align(8)
+  pub let mut tpbm_rec       : [u8; 32] = uninit @align(8)
+  pub let mut tpbm_nonce_out : [u8; 16] = uninit @align(8)
+  pub let mut tpbm_tag_out   : [u8; 16] = uninit @align(8)
+  pub let mut tpbm_flags_out : u64      = uninit @align(8)
+  pub let mut tpbm_pair      : [u8; 16] = uninit @align(8)
+  pub let mut tpbm_sb        : [u8; 304] = uninit @align(8)
+
+  pub let test_pdxb_block_meta_run : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Flat case blocks over the pdxb_block_meta entry points and superblock anchors; fixtures use distinct byte patterns. One push rbx aligns rsp, nothing is carried across calls.",
+      block: {
+        push rbx;                        // alignment spacer only, never read
+
+        // ====================================================================
+        // Setup: stamp the nonce and tag fixtures.
+        // nonce[0..8)  = 0x0807060504030201
+        // nonce[8..12) = 0x0C0B0A09
+        // tag[0..8)    = 0x1817161514131211
+        // tag[8..16)   = 0x201F1E1D1C1B1A19
+        // ====================================================================
+        lea r10, [rip + tpbm_nonce];
+        mov rax, 0x0807060504030201;
+        mov [r10 + 0], rax;
+        mov rax, 0x0C0B0A09;
+        mov_d [r10 + 8], rax;
+
+        lea r10, [rip + tpbm_tag];
+        mov rax, 0x1817161514131211;
+        mov [r10 + 0], rax;
+        mov rax, 0x201F1E1D1C1B1A19;
+        mov [r10 + 8], rax;
+
+        // ====================================================================
+        // C1: record_block_for(1000, 1000, 5000) -> 5000 (index 0).
+        // ====================================================================
+        mov rdi, 1000;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        call pdxb_block_meta_record_block_for;
+        cmp rax, 5000;
+        jne tpbm_c1_fail;
+
+        // ====================================================================
+        // C2: record_block_for(1127, 1000, 5000) -> 5000 (index 127/128 = 0).
+        // ====================================================================
+        mov rdi, 1127;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        call pdxb_block_meta_record_block_for;
+        cmp rax, 5000;
+        jne tpbm_c2_fail;
+
+        // ====================================================================
+        // C3: record_block_for(1128, 1000, 5000) -> 5001 (index 1).
+        // ====================================================================
+        mov rdi, 1128;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        call pdxb_block_meta_record_block_for;
+        cmp rax, 5001;
+        jne tpbm_c3_fail;
+
+        // ====================================================================
+        // C4: meta_region_lba_start == 0 -> PDXB_BMETA_LBA_INVALID.
+        // ====================================================================
+        mov rdi, 1000;
+        mov rsi, 1000;
+        mov rdx, 0;
+        call pdxb_block_meta_record_block_for;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c4_fail;
+
+        // ====================================================================
+        // C5: blk_lba below the data region -> INVALID (no wrap).
+        // ====================================================================
+        mov rdi, 999;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        call pdxb_block_meta_record_block_for;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c5_fail;
+
+        // ====================================================================
+        // C6: blk_lba == 2^48 -> INVALID (contract §4.2 ceiling).
+        //     Mirrors pdxb_block_encrypt's LPV_CRYPTO_ERR_LBA_EXHAUSTED.
+        // ====================================================================
+        mov rdi, 1;
+        shl rdi, 48;
+        mov rsi, 0;
+        mov rdx, 5000;
+        call pdxb_block_meta_record_block_for;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c6_fail;
+
+        // ====================================================================
+        // C7: record_offset_for(1000, 1000) -> 0 (record 0).
+        // ====================================================================
+        mov rdi, 1000;
+        mov rsi, 1000;
+        call pdxb_block_meta_record_offset_for;
+        cmp rax, 0;
+        jne tpbm_c7_fail;
+
+        // ====================================================================
+        // C8: record_offset_for(1127, 1000) -> 127 * 32 = 4064 (last record).
+        // ====================================================================
+        mov rdi, 1127;
+        mov rsi, 1000;
+        call pdxb_block_meta_record_offset_for;
+        cmp rax, 4064;
+        jne tpbm_c8_fail;
+
+        // ====================================================================
+        // C9: record_offset_for(1128, 1000) -> 0 (wraps into the next block).
+        // ====================================================================
+        mov rdi, 1128;
+        mov rsi, 1000;
+        call pdxb_block_meta_record_offset_for;
+        cmp rax, 0;
+        jne tpbm_c9_fail;
+
+        // ====================================================================
+        // C10: under-range blk_lba -> INVALID. This is the case that would
+        //      pass vacuously if the sentinel were ever written as 0,
+        //      since 0 is C7's and C9's LEGAL answer.
+        // ====================================================================
+        mov rdi, 999;
+        mov rsi, 1000;
+        call pdxb_block_meta_record_offset_for;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c10_fail;
+
+        // ====================================================================
+        // C11: region_block_count(0) -> 0 (no data region, no metadata).
+        // ====================================================================
+        mov rdi, 0;
+        call pdxb_block_meta_region_block_count;
+        cmp rax, 0;
+        jne tpbm_c11_fail;
+
+        // ====================================================================
+        // C12: region_block_count(1) -> 1 (ceiling, not floor).
+        // ====================================================================
+        mov rdi, 1;
+        call pdxb_block_meta_region_block_count;
+        cmp rax, 1;
+        jne tpbm_c12_fail;
+
+        // ====================================================================
+        // C13: region_block_count(128) -> 1 (exact fit, no spare block).
+        // ====================================================================
+        mov rdi, 128;
+        call pdxb_block_meta_region_block_count;
+        cmp rax, 1;
+        jne tpbm_c13_fail;
+
+        // ====================================================================
+        // C14: region_block_count(129) -> 2.
+        // ====================================================================
+        mov rdi, 129;
+        call pdxb_block_meta_region_block_count;
+        cmp rax, 2;
+        jne tpbm_c14_fail;
+
+        // ====================================================================
+        // C15: block_for_checked with meta_block_count = 1 refuses index 1.
+        // ====================================================================
+        mov rdi, 1128;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        mov rcx, 1;
+        call pdxb_block_meta_record_block_for_checked;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c15_fail;
+
+        // ====================================================================
+        // C16: block_for_checked with meta_block_count = 2 accepts index 1.
+        // ====================================================================
+        mov rdi, 1128;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        mov rcx, 2;
+        call pdxb_block_meta_record_block_for_checked;
+        cmp rax, 5001;
+        jne tpbm_c16_fail;
+
+        // ====================================================================
+        // C17: pack(nonce, tag, META_FLAG_WRITING, rec) -> OK, then verify
+        //      all four field slots. The +28 check is a 4-byte load
+        //      compared against exactly 2: that proves the flag byte
+        //      landed AND that reserved[3] was zeroed.
+        // ====================================================================
+        lea rdi, [rip + tpbm_nonce];
+        lea rsi, [rip + tpbm_tag];
+        mov rdx, 2;                      // META_FLAG_WRITING
+        lea rcx, [rip + tpbm_rec];
+        call pdxb_block_meta_record_pack;
+        cmp rax, 0;
+        jne tpbm_c17_fail;
+
+        lea r10, [rip + tpbm_rec];
+        mov rax, [r10 + 0];
+        mov r9, 0x0807060504030201;
+        cmp rax, r9;
+        jne tpbm_c17_fail;
+
+        lea r10, [rip + tpbm_rec];
+        mov_d rax, [r10 + 8];
+        cmp rax, 0x0C0B0A09;
+        jne tpbm_c17_fail;
+
+        lea r10, [rip + tpbm_rec];
+        mov rax, [r10 + 12];
+        mov r9, 0x1817161514131211;
+        cmp rax, r9;
+        jne tpbm_c17_fail;
+
+        lea r10, [rip + tpbm_rec];
+        mov rax, [r10 + 20];
+        mov r9, 0x201F1E1D1C1B1A19;
+        cmp rax, r9;
+        jne tpbm_c17_fail;
+
+        lea r10, [rip + tpbm_rec];
+        mov_d rax, [r10 + 28];
+        cmp rax, 2;                      // flags = 2, reserved[3] = 0
+        jne tpbm_c17_fail;
+
+        // ====================================================================
+        // C18: a reserved flag bit (0x04) is refused.
+        // ====================================================================
+        lea rdi, [rip + tpbm_nonce];
+        lea rsi, [rip + tpbm_tag];
+        mov rdx, 4;                      // reserved bit 2
+        lea rcx, [rip + tpbm_rec];
+        call pdxb_block_meta_record_pack;
+        cmp rax, 0x0C03;                 // LPV_BMETA_ERR_BAD_FLAGS
+        jne tpbm_c18_fail;
+
+        // ====================================================================
+        // C19: a NULL out_ptr is refused.
+        // ====================================================================
+        lea rdi, [rip + tpbm_nonce];
+        lea rsi, [rip + tpbm_tag];
+        mov rdx, 2;
+        mov rcx, 0;
+        call pdxb_block_meta_record_pack;
+        cmp rax, 0x0C01;                 // LPV_BMETA_ERR_NULL_PTR
+        jne tpbm_c19_fail;
+
+        // ====================================================================
+        // C20: unpack round-trips every field out of the C17 record.
+        //      Note C18 and C19 both FAILED their gate, so neither wrote
+        //      to tpbm_rec -- the record still holds C17's packing, which
+        //      is itself the no-partial-write assertion for those two.
+        //
+        //      The flags compare is a FULL u64 against 2. mov_b does not
+        //      zero-extend in paideia-as 0.37.0; a low-byte-only compare
+        //      would have let the original tag-high-qword leak through.
+        // ====================================================================
+        lea rdi, [rip + tpbm_rec];
+        lea rsi, [rip + tpbm_nonce_out];
+        lea rdx, [rip + tpbm_tag_out];
+        lea rcx, [rip + tpbm_flags_out];
+        call pdxb_block_meta_record_unpack;
+        cmp rax, 0;
+        jne tpbm_c20_fail;
+
+        lea r10, [rip + tpbm_nonce_out];
+        mov rax, [r10 + 0];
+        mov r9, 0x0807060504030201;
+        cmp rax, r9;
+        jne tpbm_c20_fail;
+
+        lea r10, [rip + tpbm_nonce_out];
+        mov_d rax, [r10 + 8];
+        cmp rax, 0x0C0B0A09;
+        jne tpbm_c20_fail;
+
+        lea r10, [rip + tpbm_tag_out];
+        mov rax, [r10 + 0];
+        mov r9, 0x1817161514131211;
+        cmp rax, r9;
+        jne tpbm_c20_fail;
+
+        lea r10, [rip + tpbm_tag_out];
+        mov rax, [r10 + 8];
+        mov r9, 0x201F1E1D1C1B1A19;
+        cmp rax, r9;
+        jne tpbm_c20_fail;
+
+        lea r10, [rip + tpbm_flags_out];
+        mov rax, [r10 + 0];              // FULL qword, not a byte
+        cmp rax, 2;
+        jne tpbm_c20_fail;
+
+        // ====================================================================
+        // C21: a NULL rec_ptr is refused by unpack.
+        // ====================================================================
+        mov rdi, 0;
+        lea rsi, [rip + tpbm_nonce_out];
+        lea rdx, [rip + tpbm_tag_out];
+        lea rcx, [rip + tpbm_flags_out];
+        call pdxb_block_meta_record_unpack;
+        cmp rax, 0x0C01;                 // LPV_BMETA_ERR_NULL_PTR
+        jne tpbm_c21_fail;
+
+        // ====================================================================
+        // C22: is_free on a WRITING record -> 0.
+        // ====================================================================
+        lea rdi, [rip + tpbm_rec];
+        call pdxb_block_meta_record_is_free;
+        cmp rax, 0;
+        jne tpbm_c22_fail;
+
+        // ====================================================================
+        // C23: is_writing on a WRITING record -> 1.
+        // ====================================================================
+        lea rdi, [rip + tpbm_rec];
+        call pdxb_block_meta_record_is_writing;
+        cmp rax, 1;
+        jne tpbm_c23_fail;
+
+        // ====================================================================
+        // C24: both predicates answer 1 for a NULL record (fail-closed;
+        //      contract §4.3 defence #1 turns "free" into a hard decrypt
+        //      refusal, so an unreadable record must land on that side).
+        // ====================================================================
+        mov rdi, 0;
+        call pdxb_block_meta_record_is_free;
+        cmp rax, 1;
+        jne tpbm_c24_fail;
+
+        mov rdi, 0;
+        call pdxb_block_meta_record_is_writing;
+        cmp rax, 1;
+        jne tpbm_c24_fail;
+
+        // ====================================================================
+        // C25: repack with META_FLAG_FREE; the predicates swap.
+        // ====================================================================
+        lea rdi, [rip + tpbm_nonce];
+        lea rsi, [rip + tpbm_tag];
+        mov rdx, 1;                      // META_FLAG_FREE
+        lea rcx, [rip + tpbm_rec];
+        call pdxb_block_meta_record_pack;
+        cmp rax, 0;
+        jne tpbm_c25_fail;
+
+        lea rdi, [rip + tpbm_rec];
+        call pdxb_block_meta_record_is_free;
+        cmp rax, 1;
+        jne tpbm_c25_fail;
+
+        lea rdi, [rip + tpbm_rec];
+        call pdxb_block_meta_record_is_writing;
+        cmp rax, 0;
+        jne tpbm_c25_fail;
+
+        // ====================================================================
+        // C26: wal_pair emits {data LBA, metadata LBA} from ONE §5.2
+        //      evaluation. 1128 is the data block; 5001 is its record's
+        //      metadata block (C3's answer), so the pair cannot skew.
+        // ====================================================================
+        mov rdi, 1128;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        lea rcx, [rip + tpbm_pair];
+        call pdxb_block_meta_record_wal_pair;
+        cmp rax, 0;
+        jne tpbm_c26_fail;
+
+        lea r10, [rip + tpbm_pair];
+        mov rax, [r10 + 0];
+        cmp rax, 1128;
+        jne tpbm_c26_fail;
+
+        lea r10, [rip + tpbm_pair];
+        mov rax, [r10 + 8];
+        cmp rax, 5001;
+        jne tpbm_c26_fail;
+
+        // ====================================================================
+        // C27: a NULL out_pair_ptr is refused before any derivation runs.
+        // ====================================================================
+        mov rdi, 1128;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        mov rcx, 0;
+        call pdxb_block_meta_record_wal_pair;
+        cmp rax, 0x0C01;                 // LPV_BMETA_ERR_NULL_PTR
+        jne tpbm_c27_fail;
+
+        // ====================================================================
+        // C28: an under-range blk_lba surfaces as ERR_LBA_RANGE (the
+        //      banded status), NOT as the out-of-band LBA sentinel --
+        //      wal_pair's result travels through out_pair_ptr, so its
+        //      rax is free to carry a real status code.
+        // ====================================================================
+        mov rdi, 999;
+        mov rsi, 1000;
+        mov rdx, 5000;
+        lea rcx, [rip + tpbm_pair];
+        call pdxb_block_meta_record_wal_pair;
+        cmp rax, 0x0C02;                 // LPV_BMETA_ERR_LBA_RANGE
+        jne tpbm_c28_fail;
+
+        // C29: the failed wal_pair calls (C27, C28) left C26's pair intact.
+        lea r10, [rip + tpbm_pair];
+        mov rax, [r10 + 0];
+        cmp rax, 1128;
+        jne tpbm_c29_fail;
+        mov rax, [r10 + 8];
+        cmp rax, 5001;
+        jne tpbm_c29_fail;
+
+        // C30: unpack refuses a NULL in each of its three out slots.
+        lea rdi, [rip + tpbm_rec];
+        mov rsi, 0;
+        lea rdx, [rip + tpbm_tag_out];
+        lea rcx, [rip + tpbm_flags_out];
+        call pdxb_block_meta_record_unpack;
+        cmp rax, 0x0C01;
+        jne tpbm_c30_fail;
+        lea rdi, [rip + tpbm_rec];
+        lea rsi, [rip + tpbm_nonce_out];
+        mov rdx, 0;
+        lea rcx, [rip + tpbm_flags_out];
+        call pdxb_block_meta_record_unpack;
+        cmp rax, 0x0C01;
+        jne tpbm_c30_fail;
+        lea rdi, [rip + tpbm_rec];
+        lea rsi, [rip + tpbm_nonce_out];
+        lea rdx, [rip + tpbm_tag_out];
+        mov rcx, 0;
+        call pdxb_block_meta_record_unpack;
+        cmp rax, 0x0C01;
+        jne tpbm_c30_fail;
+
+        // C31: region_block_count accepts 2^48 and refuses 2^48 + 1.
+        mov rdi, 1;
+        shl rdi, 48;
+        call pdxb_block_meta_region_block_count;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        je tpbm_c31_fail;
+        mov rdi, 1;
+        shl rdi, 48;
+        add rdi, 1;
+        call pdxb_block_meta_region_block_count;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c31_fail;
+
+        // C32: a meta_region_lba_start near 2^64 must not wrap into a valid LBA.
+        mov rdi, 1128;
+        mov rsi, 1000;
+        mov rdx, 0xFFFFFFFFFFFFFFFF;
+        call pdxb_block_meta_record_block_for;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c32_fail;
+        mov rdi, 1128;
+        mov rsi, 1000;
+        mov rdx, 0xFFFFFFFFFFFFFFFF;
+        mov rcx, 2;
+        call pdxb_block_meta_record_block_for_checked;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c32_fail;
+
+        // C33: block_for_checked refuses a zero meta_region_lba_start.
+        mov rdi, 1128;
+        mov rsi, 1000;
+        mov rdx, 0;
+        mov rcx, 2;
+        call pdxb_block_meta_record_block_for_checked;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c33_fail;
+
+        // C34: record_offset_for refuses blk_lba >= 2^48.
+        mov rdi, 1;
+        shl rdi, 48;
+        mov rsi, 1000;
+        call pdxb_block_meta_record_offset_for;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rax, r9;
+        jne tpbm_c34_fail;
+
+        // ====================================================================
+        // All 35 cases passed.
+        // ====================================================================
+        // C35: anchors round-trip at +268/+276/+284 and leave +260 (wrap_nonce) and +292 alone.
+        lea r10, [rip + tpbm_sb];
+        mov rax, 0x5A5A5A5A5A5A5A5A;
+        mov [r10 + 260], rax;
+        mov [r10 + 292], rax;
+        lea rdi, [rip + tpbm_sb];
+        mov rsi, 0x11;
+        call pdxb_sb_set_epoch_counter;
+        lea rdi, [rip + tpbm_sb];
+        mov rsi, 0x22;
+        call pdxb_sb_set_meta_region_lba_start;
+        lea rdi, [rip + tpbm_sb];
+        mov rsi, 0x33;
+        call pdxb_sb_set_meta_block_count;
+        lea r10, [rip + tpbm_sb];
+        mov rax, [r10 + 268];
+        cmp rax, 0x11;
+        jne tpbm_c35_fail;
+        mov rax, [r10 + 276];
+        cmp rax, 0x22;
+        jne tpbm_c35_fail;
+        mov rax, [r10 + 284];
+        cmp rax, 0x33;
+        jne tpbm_c35_fail;
+        mov r9, 0x5A5A5A5A5A5A5A5A;
+        mov rax, [r10 + 260];
+        cmp rax, r9;
+        jne tpbm_c35_fail;
+        mov rax, [r10 + 292];
+        cmp rax, r9;
+        jne tpbm_c35_fail;
+        lea rdi, [rip + tpbm_sb];
+        call pdxb_sb_get_epoch_counter;
+        cmp rax, 0x11;
+        jne tpbm_c35_fail;
+        lea rdi, [rip + tpbm_sb];
+        call pdxb_sb_get_meta_region_lba_start;
+        cmp rax, 0x22;
+        jne tpbm_c35_fail;
+        lea rdi, [rip + tpbm_sb];
+        call pdxb_sb_get_meta_block_count;
+        cmp rax, 0x33;
+        jne tpbm_c35_fail;
+
+        xor rax, rax;
+        pop rbx;
+        ret;
+
+      tpbm_c35_fail:
+        mov rax, 35;
+        pop rbx;
+        ret;
+
+      tpbm_c1_fail:
+        mov rax, 1;
+        pop rbx;
+        ret;
+
+      tpbm_c2_fail:
+        mov rax, 2;
+        pop rbx;
+        ret;
+
+      tpbm_c3_fail:
+        mov rax, 3;
+        pop rbx;
+        ret;
+
+      tpbm_c4_fail:
+        mov rax, 4;
+        pop rbx;
+        ret;
+
+      tpbm_c5_fail:
+        mov rax, 5;
+        pop rbx;
+        ret;
+
+      tpbm_c6_fail:
+        mov rax, 6;
+        pop rbx;
+        ret;
+
+      tpbm_c7_fail:
+        mov rax, 7;
+        pop rbx;
+        ret;
+
+      tpbm_c8_fail:
+        mov rax, 8;
+        pop rbx;
+        ret;
+
+      tpbm_c9_fail:
+        mov rax, 9;
+        pop rbx;
+        ret;
+
+      tpbm_c10_fail:
+        mov rax, 10;
+        pop rbx;
+        ret;
+
+      tpbm_c11_fail:
+        mov rax, 11;
+        pop rbx;
+        ret;
+
+      tpbm_c12_fail:
+        mov rax, 12;
+        pop rbx;
+        ret;
+
+      tpbm_c13_fail:
+        mov rax, 13;
+        pop rbx;
+        ret;
+
+      tpbm_c14_fail:
+        mov rax, 14;
+        pop rbx;
+        ret;
+
+      tpbm_c15_fail:
+        mov rax, 15;
+        pop rbx;
+        ret;
+
+      tpbm_c16_fail:
+        mov rax, 16;
+        pop rbx;
+        ret;
+
+      tpbm_c17_fail:
+        mov rax, 17;
+        pop rbx;
+        ret;
+
+      tpbm_c18_fail:
+        mov rax, 18;
+        pop rbx;
+        ret;
+
+      tpbm_c19_fail:
+        mov rax, 19;
+        pop rbx;
+        ret;
+
+      tpbm_c20_fail:
+        mov rax, 20;
+        pop rbx;
+        ret;
+
+      tpbm_c21_fail:
+        mov rax, 21;
+        pop rbx;
+        ret;
+
+      tpbm_c22_fail:
+        mov rax, 22;
+        pop rbx;
+        ret;
+
+      tpbm_c23_fail:
+        mov rax, 23;
+        pop rbx;
+        ret;
+
+      tpbm_c24_fail:
+        mov rax, 24;
+        pop rbx;
+        ret;
+
+      tpbm_c25_fail:
+        mov rax, 25;
+        pop rbx;
+        ret;
+
+      tpbm_c26_fail:
+        mov rax, 26;
+        pop rbx;
+        ret;
+
+      tpbm_c27_fail:
+        mov rax, 27;
+        pop rbx;
+        ret;
+
+      tpbm_c28_fail:
+        mov rax, 28;
+        pop rbx;
+        ret;
+
+      tpbm_c29_fail:
+        mov rax, 29;
+        pop rbx;
+        ret;
+
+      tpbm_c30_fail:
+        mov rax, 30;
+        pop rbx;
+        ret;
+
+      tpbm_c31_fail:
+        mov rax, 31;
+        pop rbx;
+        ret;
+
+      tpbm_c32_fail:
+        mov rax, 32;
+        pop rbx;
+        ret;
+
+      tpbm_c33_fail:
+        mov rax, 33;
+        pop rbx;
+        ret;
+
+      tpbm_c34_fail:
+        mov rax, 34;
+        pop rbx;
+        ret;
+      }
+    }
+}

@@ -481,3 +481,13 @@ future tag is cut.
 wave-level rationale and the full milestone breakdown. See
 [`design/architecture.md`](design/architecture.md) in this repo for the
 internal shape.
+
+## v1.2.0
+
+- PFS-03 (#2570): `mount_table_find_by_path` over 72-byte rows (`MTE_SUMMARY_BYTES_V2`) with a BLAKE3 `mountpoint_path_hash` at +40; `mte_get/set_mountpoint_path_hash`; `mount_table_normalise_path` (new module).
+- `MTE_SUMMARY_BYTES` stays 40 and `mount_table_snapshot` still emits 40-byte rows. Moving the stride must ship with the kernel `_mount_table[]` widening plus 576-byte `tmts_out` and `umnt_tr_entries_scratch` (umount.pdxfs), or the latter overruns.
+- Mirrored constants: `MTE_OFF_MOUNTPOINT_PATH_HASH`/`MTE_SUMMARY_BYTES_V2` with `LPV_MTF_ROW_*`; `LPV_MTNP_ERR_*` with `LPV_MTR_ERR_*`.
+- `mount_table_find_by_path` uses module-level scratch, so it is not reentrant.
+- PFS-05-IMPL/PFS-14b (#2730, #2734): `pdxb_block_meta` codec, superblock anchors at +268/+276/+284, band 0x0C00 `LPV_BMETA_*` (see `design/pdxfs/block-meta-record-codec.md`).
+- Not done: WAL enlistment (PFS-11), QEMU round trip (needs a mkfs `--size`), `doc/libpdx-volume.pdxdoc`.
+- `mov_b` does not zero-extend: every byte load whose full register is read needs `xor reg, reg` first.

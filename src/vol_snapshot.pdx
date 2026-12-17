@@ -366,6 +366,7 @@ module VolSnapshot = structure {
         mov [rsi + 72], rax;
 
         // retention_policy -> +80 (u8 byte, zero-extended)
+        xor rax, rax;
         mov_b rax, [rdi + 64];
         mov [rsi + 80], rax;
 

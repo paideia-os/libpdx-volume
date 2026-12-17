@@ -20,6 +20,7 @@
 //   0x0800..0x08FF  LPV_QUOTA_*         (pdxb_quota_check / _commit)
 //   0x0900..0x09FF  LPV_CRYPTO_*        (pdxb_crypto: KEK/AEAD/KDF)
 //   0x0A00..0x0AFF  LPV_ORDER_*         (mount_deps topological sort)
+//   0x0C00..0x0CFF  LPV_BMETA_*         (pdxb_block_meta)
 //   0x0F00          LPV_STUB            (generic not-implemented)
 //
 // **Compatibility posture.** The existing per-module error constants
@@ -79,6 +80,10 @@ module LpvErrors = structure {
   // mount_table row (band 0x0200)
   pub let LPV_E_MTR_BAD_MAGIC : u64 = 0x0201
   pub let LPV_E_MTR_ROW_DEAD  : u64 = 0x0202
+  pub let LPV_E_MTR_NOT_FOUND     : u64 = 0x0203
+  pub let LPV_E_MTR_PATH_TOO_LONG : u64 = 0x0204
+  pub let LPV_E_MTR_BAD_PATH      : u64 = 0x0205
+  pub let LPV_E_MTR_HASH_FAIL     : u64 = 0x0206
 
   // mount_table snapshot (band 0x0300)
   pub let LPV_E_MTS_BAD_MAGIC : u64 = 0x0301

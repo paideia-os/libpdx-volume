@@ -872,4 +872,57 @@ module PdxbSuperblock = structure {
         ret;
       }
     }
+
+  // Paired-metadata anchors (block-crypto-contract.md section 5.3), raw 4096-byte buffer, inside
+  // the signed range, so no wire-format bump. Call before pdxb_sign_superblock.
+  //   +268 epoch_counter, +276 meta_region_lba_start, +284 meta_block_count (u64 each)
+
+  pub let PDXB_D_OFF_EPOCH_COUNTER        : u64 = 268   // 8 B
+  pub let PDXB_D_OFF_META_REGION_LBA_START : u64 = 276  // 8 B
+  pub let PDXB_D_OFF_META_BLOCK_COUNT     : u64 = 284   // 8 B
+
+  // pdxb_sb_get_epoch_counter(sb_ptr) -> u64
+  pub let pdxb_sb_get_epoch_counter : (u64) -> u64 !{mem} @{} =
+    fn (sb_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Qword load of epoch_counter; zero is legal, so no gate.",
+      block: { mov rax, [rdi + 268]; ret; }
+    }
+
+  pub let pdxb_sb_set_epoch_counter : (u64, u64) -> u64 !{mem} @{} =
+    fn (sb_ptr: u64) (value: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Qword store of epoch_counter.",
+      block: { mov [rdi + 268], rsi; xor rax, rax; ret; }
+    }
+
+  // pdxb_sb_get_meta_region_lba_start(sb_ptr) -> u64
+  pub let pdxb_sb_get_meta_region_lba_start : (u64) -> u64 !{mem} @{} =
+    fn (sb_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Qword load; not gated on zero so fsck can read a bad value (block_for refuses zero).",
+      block: { mov rax, [rdi + 276]; ret; }
+    }
+
+  pub let pdxb_sb_set_meta_region_lba_start : (u64, u64) -> u64 !{mem} @{} =
+    fn (sb_ptr: u64) (value: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Qword store of meta_region_lba_start.",
+      block: { mov [rdi + 276], rsi; xor rax, rax; ret; }
+    }
+
+  // pdxb_sb_get_meta_block_count(sb_ptr) -> u64
+  pub let pdxb_sb_get_meta_block_count : (u64) -> u64 !{mem} @{} =
+    fn (sb_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Qword load; zero is legal (no data region).",
+      block: { mov rax, [rdi + 284]; ret; }
+    }
+
+  pub let pdxb_sb_set_meta_block_count : (u64, u64) -> u64 !{mem} @{} =
+    fn (sb_ptr: u64) (value: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Qword store of meta_block_count.",
+      block: { mov [rdi + 284], rsi; xor rax, rax; ret; }
+    }
 }

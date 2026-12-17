@@ -190,6 +190,7 @@ module PdxbQuota = structure {
         mov [rsi + 8], rcx;
 
         // subject_kind (u8 at +6) -> +16
+        xor rax, rax;
         mov_b rax, [rdi + 6];
         mov [rsi + 16], rax;
 
@@ -342,6 +343,7 @@ module PdxbQuota = structure {
         add r13, r11;                    // r13 = &table[i]
 
         // kind check
+        xor rax, rax;
         mov_b rax, [r13 + 6];
         cmp rax, rdi;
         jne lpv_ql_next;

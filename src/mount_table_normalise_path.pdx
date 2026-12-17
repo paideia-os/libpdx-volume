@@ -1,0 +1,117 @@
+// MountTableNormalisePath: canonical form of a mount-point path, shared by whoever writes a
+// mountpoint_path_hash and whoever looks one up (paideia-os#2570).
+//
+// Collapses runs of '/' and strips one trailing '/' (the root "/" survives). The output is
+// NUL-terminated and *out_len_ptr excludes the NUL. No '.'/'..', symlink or Unicode handling.
+// Trailing-component case folding is reserved and stays fail-closed (case-sensitive) because no
+// kernel row carries a case-sensitivity bit yet.
+module MountTableNormalisePath = structure {
+
+  // Values 4 and 5 mirror LPV_MTR_ERR_PATH_TOO_LONG / _BAD_PATH in mount_table.pdx, so a status
+  // propagates unchanged.
+  pub let LPV_MTNP_OK                 : u64 = 0
+  pub let LPV_MTNP_ERR_PATH_TOO_LONG  : u64 = 4   // out_cap < src_len + 1
+  pub let LPV_MTNP_ERR_BAD_PATH       : u64 = 5   // src_len == 0
+
+  // ASCII '/' — the one byte with structural meaning here.
+  pub let LPV_MTNP_SLASH : u64 = 0x2F
+
+  // 0 = every filesystem is case-sensitive; flipping it is unsound until a row carries the bit.
+  pub let LPV_MTNP_CASE_FOLD_ENABLED : u64 = 0
+
+  // Longest path this library's own scratch buffers are sized for.
+  // Informational here (this function is bounded by the caller's
+  // out_cap, not by this constant); src/mount_table.pdx sizes its
+  // lpv_mtf_norm_buf to exactly this and passes it as out_cap.
+  pub let LPV_MTNP_PATH_MAX : u64 = 1024
+
+  // ==========================================================================
+  // mount_table_normalise_path(src_ptr, src_len, out_ptr, out_cap, out_len_ptr) -> u64
+  pub let mount_table_normalise_path : (u64, u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (src_ptr: u64) (src_len: u64) (out_ptr: u64) (out_cap: u64) (out_len_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Single forward pass: skip a slash when the previous emitted byte was one, strip one trailing slash unless the path is only the root slash, NUL-terminate. out_cap >= src_len+1 is checked first so every store is in bounds. xor before mov_b loads.",
+      block: {
+        // ---- Gate 1: an empty path has no canonical form. ----
+        cmp rsi, 0;
+        je  lpv_mtnp_bad_path;
+
+        // ---- Gate 2: out_cap must hold src_len bytes plus the NUL. ----
+        mov rax, rsi;
+        add rax, 1;
+        cmp rcx, rax;
+        jb  lpv_mtnp_too_long;
+
+        // ---- Cursors. rsi becomes src_end; src_len is done with. ----
+        add rsi, rdi;                    // rsi = src_ptr + src_len
+        mov r10, rdx;                    // out cursor = out base
+        xor r9, r9;                      // prev_emitted_was_slash = 0
+
+      lpv_mtnp_loop:
+        cmp rdi, rsi;
+        jae lpv_mtnp_scan_done;
+
+        xor rax, rax;
+        mov_b rax, [rdi];                // current byte, zero-extended
+        add rdi, 1;                      // advance before any branch
+
+        cmp rax, 0x2F;                   // LPV_MTNP_SLASH
+        jne lpv_mtnp_emit;
+
+        // --- R1: collapse a run of '/' to one '/'. ---
+        cmp r9, 0;
+        jne lpv_mtnp_loop;               // already emitted a slash: drop this one
+        mov r9, 1;
+        jmp lpv_mtnp_store;
+
+      lpv_mtnp_emit:
+        xor r9, r9;
+
+      lpv_mtnp_store:
+        mov_b [r10], rax;
+        add r10, 1;
+        jmp lpv_mtnp_loop;
+
+      lpv_mtnp_scan_done:
+        // ---- out_len = out_cursor - out_base ----
+        mov rcx, r10;
+        sub rcx, rdx;
+
+        // ---- R2: strip ONE trailing '/', but never empty the path
+        // (so the bare root "/" survives). ----
+        cmp rcx, 1;
+        jbe lpv_mtnp_no_strip;
+        cmp r9, 0;                       // r9 still describes the LAST emitted byte
+        je  lpv_mtnp_no_strip;
+        sub r10, 1;
+        sub rcx, 1;
+
+      lpv_mtnp_no_strip:
+        // ---- Reserved case-fold arm, unreachable while LPV_MTNP_CASE_FOLD_ENABLED is 0. ----
+        mov rax, 0;                      // LPV_MTNP_CASE_FOLD_ENABLED
+        cmp rax, 0;
+        je  lpv_mtnp_no_case_fold;
+        // --- unreachable at v1.2.0: reserved case-fold arm ---
+        jmp lpv_mtnp_no_case_fold;
+
+      lpv_mtnp_no_case_fold:
+        // ---- Always NUL-terminate; in bounds by Gate 2. ----
+        xor rax, rax;
+        mov_b [r10], rax;
+
+        // ---- *out_len_ptr = out_len (excludes the NUL). ----
+        mov [r8 + 0], rcx;
+
+        xor rax, rax;                    // LPV_MTNP_OK
+        ret;
+
+      lpv_mtnp_too_long:
+        mov rax, 4;                      // LPV_MTNP_ERR_PATH_TOO_LONG
+        ret;
+
+      lpv_mtnp_bad_path:
+        mov rax, 5;                      // LPV_MTNP_ERR_BAD_PATH
+        ret;
+      }
+    }
+}

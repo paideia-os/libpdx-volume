@@ -1,0 +1,486 @@
+// tests/test_mount_table_find_by_path.pdx: matrix for MountTable::mount_table_find_by_path
+// (paideia-os#2570) over a hand-built 8-row EXTENDED (72-byte) snapshot; rows 0/2/4/6 live,
+// 1/3/5/7 dead, row 3 stamped with "/dead/row" so only the liveness gate can make that a miss.
+// Each row's +0 holds 100+i as a tripwire for a mis-sized hash stamp (exit 10).
+//
+// Returns 0 on pass, else the failing case ordinal. 9 = fixture stamp failed, 10 = tripwire.
+// Cases 1-4 hit rows 0/2/4/6; 5 miss; 6/7/17 trailing/double/triple-slash normalisation; 8 dead row;
+// 11 len 0 -> BAD_PATH; 12 len 1025 -> PATH_TOO_LONG; 13-16 one flipped bit in each digest qword -> miss.
+// The out-param is poisoned with 0xFF..FF (0 is a legal mount_id) and must be untouched on every
+// non-OK status.
+//
+// run() pads rsp by 8 so every call is aligned; tmtf_expect pushes three registers, one a spacer.
+
+module TestMountTableFindByPath = structure {
+
+  // Extended-row geometry, mirrored from mount_table_snapshot.pdx.
+  pub let TMTF_ROW_OFF_VNODE_IDX : u64 = 0
+  pub let TMTF_ROW_OFF_FLAGS     : u64 = 24
+  pub let TMTF_ROW_OFF_PATH_HASH : u64 = 40
+  pub let TMTF_ROW_BYTES         : u64 = 72    // MTE_SUMMARY_BYTES_V2
+  pub let TMTF_ROW_COUNT         : u64 = 8
+  pub let TMTF_FLAG_VALID        : u64 = 0x01
+
+  // --- Expected statuses, mirrored from src/mount_table.pdx. ---
+  pub let TMTF_LPV_MTR_OK            : u64 = 0
+  pub let TMTF_LPV_MTR_ERR_NOT_FOUND : u64 = 3
+
+  // Path literals: size is visible bytes + NUL; callers pass the visible length.
+  pub let tmtf_p_root       : [u8; 2]  = "/\0"
+  pub let tmtf_p_data       : [u8; 10] = "/mnt/data\0"
+  pub let tmtf_p_system     : [u8; 8]  = "/system\0"
+  pub let tmtf_p_home       : [u8; 18] = "/home/founder/vol\0"
+  pub let tmtf_p_nope       : [u8; 6]  = "/nope\0"
+  pub let tmtf_p_data_slash : [u8; 11] = "/mnt/data/\0"
+  pub let tmtf_p_data_dbl   : [u8; 12] = "//mnt//data\0"
+  pub let tmtf_p_dead       : [u8; 10] = "/dead/row\0"
+  pub let tmtf_p_triple     : [u8; 4]  = "///\0"
+
+  // --- Fixture + scratch (.bss). ---
+  pub let mut tmtf_rows     : [u8; 576]  = uninit @align(8)  // 8 * 72
+  pub let mut tmtf_norm     : [u8; 1025] = uninit @align(8)  // 1024 + NUL
+  pub let mut tmtf_norm_len : u64        = uninit @align(8)
+  pub let mut tmtf_hash     : [u8; 32]   = uninit @align(8)
+  pub let mut tmtf_found_id : u64        = uninit @align(8)
+
+  // tmtf_stamp(row_idx, path_ptr, path_len): normalise, hash, stamp into tmtf_rows[row_idx]. 0 ok, 1 refused.
+  pub let tmtf_stamp : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (row_idx: u64) (path_ptr: u64) (path_len: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Normalises, hashes, and stamps row_idx via the setter; rbx holds row_idx across the calls (odd push count aligns rsp). Status of every step is checked.",
+      block: {
+        push rbx;
+        mov rbx, rdi;                    // row_idx
+
+        // ---- Step 1: normalise(path_ptr, path_len) -> tmtf_norm ----
+        mov rdi, rsi;                    // src_ptr  = path_ptr
+        mov rsi, rdx;                    // src_len  = path_len
+        lea rdx, [rip + tmtf_norm];
+        mov rcx, 1025;
+        lea r8,  [rip + tmtf_norm_len];
+        call mount_table_normalise_path;
+        cmp rax, 0;
+        jne tmtf_st_fail;
+
+        // ---- Step 2: BLAKE3-256(tmtf_norm, norm_len) -> tmtf_hash ----
+        lea rdi, [rip + tmtf_norm];
+        lea r11, [rip + tmtf_norm_len];
+        mov rsi, [r11 + 0];
+        lea rdx, [rip + tmtf_hash];
+        call paideia_crypto_blake3_hash;
+        cmp rax, 0;
+        jne tmtf_st_fail;
+
+        // ---- Step 3: stamp tmtf_rows[row_idx].mountpoint_path_hash ----
+        imul rdi, rbx, 72;               // TMTF_ROW_BYTES
+        lea r11, [rip + tmtf_rows];
+        add rdi, r11;
+        lea rsi, [rip + tmtf_hash];
+        call mte_set_mountpoint_path_hash;
+        cmp rax, 0;
+        jne tmtf_st_fail;
+
+        xor rax, rax;
+        jmp tmtf_st_ret;
+
+      tmtf_st_fail:
+        mov rax, 1;
+
+      tmtf_st_ret:
+        pop rbx;
+        ret;
+      }
+    }
+
+  // tmtf_expect(path_ptr, path_len, expect_status, expect_id): 0 pass, 1 mismatch.
+  pub let tmtf_expect : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (path_ptr: u64) (path_len: u64) (expect_status: u64) (expect_id: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Poisons the out slot, calls find_by_path, compares status; on OK compares mount_id, otherwise requires the poison intact. rbx/r12 hold expectations across the call; r13 is a parity spacer.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;                        // parity spacer (odd push count)
+
+        mov rbx, rdx;                    // expect_status
+        mov r12, rcx;                    // expect_id
+
+        // ---- Poison the out parameter. 0 is a LEGAL mount_id, so the
+        // poison must not be 0. ----
+        mov rax, 0xFFFFFFFFFFFFFFFF;
+        lea r11, [rip + tmtf_found_id];
+        mov [r11 + 0], rax;
+
+        // ---- find(path_ptr, path_len, &tmtf_rows, 8, &tmtf_found_id) ----
+        lea rdx, [rip + tmtf_rows];
+        mov rcx, 8;                      // TMTF_ROW_COUNT
+        lea r8,  [rip + tmtf_found_id];
+        call mount_table_find_by_path;
+
+        cmp rax, rbx;
+        jne tmtf_ex_fail;
+
+        // ---- mount_id is only asserted on the OK path. ----
+        cmp rbx, 0;
+        jne tmtf_ex_untouched;
+
+        lea r11, [rip + tmtf_found_id];
+        mov rax, [r11 + 0];
+        cmp rax, r12;
+        jne tmtf_ex_fail;
+        jmp tmtf_ex_ok;
+
+      tmtf_ex_untouched:
+        // Non-OK must leave the poison in place.
+        mov r10, 0xFFFFFFFFFFFFFFFF;
+        lea r11, [rip + tmtf_found_id];
+        mov rax, [r11 + 0];
+        cmp rax, r10;
+        jne tmtf_ex_fail;
+
+      tmtf_ex_ok:
+        xor rax, rax;
+        jmp tmtf_ex_ret;
+
+      tmtf_ex_fail:
+        mov rax, 1;
+
+      tmtf_ex_ret:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      }
+    }
+
+  pub let test_mount_table_find_by_path_run : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Builds the 8-row fixture, checks the tripwire, then runs the cases. Nothing is carried across calls; sub rsp,8 aligns them.",
+      block: {
+        sub rsp, 8;                      // align for every nested call
+
+        // ---- (1) Zero all 576 bytes = 72 qwords. ----
+        lea r10, [rip + tmtf_rows];
+        xor rax, rax;
+        xor rcx, rcx;
+      tmtf_zero:
+        mov [r10 + rcx * 8], rax;
+        add rcx, 1;
+        cmp rcx, 72;
+        jb  tmtf_zero;
+
+        // ---- (2) Per-row sentinel mountpoint_vnode_idx = 100 + i. ----
+        xor r9, r9;                      // i = 0
+      tmtf_sent:
+        cmp r9, 8;
+        jae tmtf_sent_done;
+        imul r8, r9, 72;
+        add  r8, r10;
+        mov rax, 100;
+        add rax, r9;
+        mov [r8 + 0], rax;
+        add r9, 1;
+        jmp tmtf_sent;
+      tmtf_sent_done:
+
+        // ---- (3) flags bit0 (VALID) on rows 0, 2, 4, 6 only. ----
+        mov rax, 1;
+        mov [r10 + 24],  rax;            // row 0 flags  (0*72 + 24)
+        mov [r10 + 168], rax;            // row 2 flags  (2*72 + 24)
+        mov [r10 + 312], rax;            // row 4 flags  (4*72 + 24)
+        mov [r10 + 456], rax;            // row 6 flags  (6*72 + 24)
+
+        // ---- (4) Stamp the hash bands. ----
+        mov rdi, 0;
+        lea rsi, [rip + tmtf_p_root];
+        mov rdx, 1;
+        call tmtf_stamp;
+        cmp rax, 0;
+        jne tmtf_stamp_fail;
+
+        mov rdi, 2;
+        lea rsi, [rip + tmtf_p_data];
+        mov rdx, 9;
+        call tmtf_stamp;
+        cmp rax, 0;
+        jne tmtf_stamp_fail;
+
+        mov rdi, 4;
+        lea rsi, [rip + tmtf_p_system];
+        mov rdx, 7;
+        call tmtf_stamp;
+        cmp rax, 0;
+        jne tmtf_stamp_fail;
+
+        mov rdi, 6;
+        lea rsi, [rip + tmtf_p_home];
+        mov rdx, 17;
+        call tmtf_stamp;
+        cmp rax, 0;
+        jne tmtf_stamp_fail;
+
+        // Row 3 is DEAD but IS stamped -- see case 8.
+        mov rdi, 3;
+        lea rsi, [rip + tmtf_p_dead];
+        mov rdx, 9;
+        call tmtf_stamp;
+        cmp rax, 0;
+        jne tmtf_stamp_fail;
+
+        // ---- Tripwire: the +0 sentinels must have survived. ----
+        lea r10, [rip + tmtf_rows];
+        xor r9, r9;
+      tmtf_trip:
+        cmp r9, 8;
+        jae tmtf_trip_done;
+        imul r8, r9, 72;
+        add  r8, r10;
+        mov rax, 100;
+        add rax, r9;
+        mov rcx, [r8 + 0];
+        cmp rax, rcx;
+        jne tmtf_trip_fail;
+        add r9, 1;
+        jmp tmtf_trip;
+      tmtf_trip_done:
+
+        // ---- Case 1: "/" -> OK, mount_id 0. ----
+        lea rdi, [rip + tmtf_p_root];
+        mov rsi, 1;
+        mov rdx, 0;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case1_fail;
+
+        // ---- Case 2: "/mnt/data" -> OK, mount_id 2. ----
+        lea rdi, [rip + tmtf_p_data];
+        mov rsi, 9;
+        mov rdx, 0;
+        mov rcx, 2;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case2_fail;
+
+        // ---- Case 3: "/system" -> OK, mount_id 4. ----
+        lea rdi, [rip + tmtf_p_system];
+        mov rsi, 7;
+        mov rdx, 0;
+        mov rcx, 4;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case3_fail;
+
+        // ---- Case 4: "/home/founder/vol" -> OK, mount_id 6. ----
+        lea rdi, [rip + tmtf_p_home];
+        mov rsi, 17;
+        mov rdx, 0;
+        mov rcx, 6;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case4_fail;
+
+        // ---- Case 5: "/nope" -> LPV_MTR_ERR_NOT_FOUND (3). ----
+        lea rdi, [rip + tmtf_p_nope];
+        mov rsi, 5;
+        mov rdx, 3;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case5_fail;
+
+        // ---- Case 6: "/mnt/data/" (trailing slash) -> OK, mount_id 2. ----
+        lea rdi, [rip + tmtf_p_data_slash];
+        mov rsi, 10;
+        mov rdx, 0;
+        mov rcx, 2;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case6_fail;
+
+        // ---- Case 7: "//mnt//data" (double slash) -> OK, mount_id 2. ----
+        lea rdi, [rip + tmtf_p_data_dbl];
+        mov rsi, 11;
+        mov rdx, 0;
+        mov rcx, 2;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case7_fail;
+
+        // ---- Case 8: "/dead/row" (stamped on a DEAD row) -> 3. ----
+        lea rdi, [rip + tmtf_p_dead];
+        mov rsi, 9;
+        mov rdx, 3;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case8_fail;
+
+        // ---- Case 11: path_len 0 -> LPV_MTR_ERR_BAD_PATH (5). ----
+        lea rdi, [rip + tmtf_p_root];
+        mov rsi, 0;
+        mov rdx, 5;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case11_fail;
+
+        // ---- Case 12: path_len 1025 -> LPV_MTR_ERR_PATH_TOO_LONG (4). ----
+        lea rdi, [rip + tmtf_p_root];
+        mov rsi, 1025;
+        mov rdx, 4;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case12_fail;
+
+        // ---- Case 13: bit flipped in row 0's hash qword at +40; every
+        // ---- digest byte is compared, so "/" must miss. ----
+        lea r10, [rip + tmtf_rows];
+        mov rax, [r10 + 40];
+        mov r9, 1;
+        xor rax, r9;
+        mov [r10 + 40], rax;
+        lea rdi, [rip + tmtf_p_root];
+        mov rsi, 1;
+        mov rdx, 3;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case13_fail;
+        lea r10, [rip + tmtf_rows];
+        mov rax, [r10 + 40];
+        mov r9, 1;
+        xor rax, r9;
+        mov [r10 + 40], rax;
+
+        // ---- Case 14: bit flipped in row 0's hash qword at +48; every
+        // ---- digest byte is compared, so "/" must miss. ----
+        lea r10, [rip + tmtf_rows];
+        mov rax, [r10 + 48];
+        mov r9, 1;
+        xor rax, r9;
+        mov [r10 + 48], rax;
+        lea rdi, [rip + tmtf_p_root];
+        mov rsi, 1;
+        mov rdx, 3;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case14_fail;
+        lea r10, [rip + tmtf_rows];
+        mov rax, [r10 + 48];
+        mov r9, 1;
+        xor rax, r9;
+        mov [r10 + 48], rax;
+
+        // ---- Case 15: bit flipped in row 0's hash qword at +56; every
+        // ---- digest byte is compared, so "/" must miss. ----
+        lea r10, [rip + tmtf_rows];
+        mov rax, [r10 + 56];
+        mov r9, 1;
+        xor rax, r9;
+        mov [r10 + 56], rax;
+        lea rdi, [rip + tmtf_p_root];
+        mov rsi, 1;
+        mov rdx, 3;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case15_fail;
+        lea r10, [rip + tmtf_rows];
+        mov rax, [r10 + 56];
+        mov r9, 1;
+        xor rax, r9;
+        mov [r10 + 56], rax;
+
+        // ---- Case 16: bit flipped in row 0's hash qword at +64; every
+        // ---- digest byte is compared, so "/" must miss. ----
+        lea r10, [rip + tmtf_rows];
+        mov rax, [r10 + 64];
+        mov r9, 1;
+        xor rax, r9;
+        mov [r10 + 64], rax;
+        lea rdi, [rip + tmtf_p_root];
+        mov rsi, 1;
+        mov rdx, 3;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case16_fail;
+        lea r10, [rip + tmtf_rows];
+        mov rax, [r10 + 64];
+        mov r9, 1;
+        xor rax, r9;
+        mov [r10 + 64], rax;
+
+        // ---- Case 17: "///" collapses to the root "/" -> OK, mount_id 0. ----
+        lea rdi, [rip + tmtf_p_triple];
+        mov rsi, 3;
+        mov rdx, 0;
+        mov rcx, 0;
+        call tmtf_expect;
+        cmp rax, 0;
+        jne tmtf_case17_fail;
+
+        xor rax, rax;                    // all cases passed
+        jmp tmtf_run_ret;
+
+      tmtf_case1_fail:
+        mov rax, 1;
+        jmp tmtf_run_ret;
+      tmtf_case2_fail:
+        mov rax, 2;
+        jmp tmtf_run_ret;
+      tmtf_case3_fail:
+        mov rax, 3;
+        jmp tmtf_run_ret;
+      tmtf_case4_fail:
+        mov rax, 4;
+        jmp tmtf_run_ret;
+      tmtf_case5_fail:
+        mov rax, 5;
+        jmp tmtf_run_ret;
+      tmtf_case6_fail:
+        mov rax, 6;
+        jmp tmtf_run_ret;
+      tmtf_case7_fail:
+        mov rax, 7;
+        jmp tmtf_run_ret;
+      tmtf_case8_fail:
+        mov rax, 8;
+        jmp tmtf_run_ret;
+      tmtf_case11_fail:
+        mov rax, 11;
+        jmp tmtf_run_ret;
+      tmtf_case12_fail:
+        mov rax, 12;
+        jmp tmtf_run_ret;
+      tmtf_case13_fail:
+        mov rax, 13;
+        jmp tmtf_run_ret;
+      tmtf_case14_fail:
+        mov rax, 14;
+        jmp tmtf_run_ret;
+      tmtf_case15_fail:
+        mov rax, 15;
+        jmp tmtf_run_ret;
+      tmtf_case16_fail:
+        mov rax, 16;
+        jmp tmtf_run_ret;
+      tmtf_case17_fail:
+        mov rax, 17;
+        jmp tmtf_run_ret;
+      tmtf_stamp_fail:
+        mov rax, 9;
+        jmp tmtf_run_ret;
+      tmtf_trip_fail:
+        mov rax, 10;
+
+      tmtf_run_ret:
+        add rsp, 8;
+        ret;
+      }
+    }
+}

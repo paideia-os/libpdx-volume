@@ -308,4 +308,51 @@ module MountTableSnapshot = structure {
   // both names bind to the same 40-byte value so downstream callers
   // can use either.
   pub let MTE_BYTES : u64 = 40
+
+  // Extended entry: the 40-byte summary plus mountpoint_path_hash[32] (BLAKE3-256 of the
+  // normalised path) at +40. MTE_SUMMARY_BYTES stays 40: widening the stride also changes
+  // umount.pdxfs's umnt_tr_entries_scratch and test_mount_table_snapshot's buffers (see STATUS.md).
+  pub let MTE_OFF_MOUNTPOINT_PATH_HASH : u64 = 40   // [u8; 32], BLAKE3-256
+  pub let MTE_PATH_HASH_BYTES          : u64 = 32
+  pub let MTE_SUMMARY_BYTES_V2         : u64 = 72   // 40 + 32
+
+  // mte_get_mountpoint_path_hash(entry_ptr, out_ptr) -> u64: copies the 32-byte digest at +40.
+  // entry_ptr must address a 72-byte row; a 40-byte row has no band (unchecked precondition).
+  pub let mte_get_mountpoint_path_hash : (u64, u64) -> u64 !{mem} @{} =
+    fn (entry_ptr: u64) (out_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Four qword copies from +40 to out_ptr; leaf, only rax written.",
+      block: {
+        mov rax, [rdi + 40];
+        mov [rsi + 0],  rax;
+        mov rax, [rdi + 48];
+        mov [rsi + 8],  rax;
+        mov rax, [rdi + 56];
+        mov [rsi + 16], rax;
+        mov rax, [rdi + 64];
+        mov [rsi + 24], rax;
+        xor rax, rax;                    // LPV_MTS_OK
+        ret;
+      }
+    }
+
+  // mte_set_mountpoint_path_hash(entry_ptr, src_ptr) -> u64: copies all 32 bytes (a partial
+  // stamp would look stamped to find_by_path's zero-band gate). Writes a caller-owned decoded row only.
+  pub let mte_set_mountpoint_path_hash : (u64, u64) -> u64 !{mem} @{} =
+    fn (entry_ptr: u64) (src_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Four qword copies from src_ptr into +40; leaf, only rax written.",
+      block: {
+        mov rax, [rsi + 0];
+        mov [rdi + 40], rax;
+        mov rax, [rsi + 8];
+        mov [rdi + 48], rax;
+        mov rax, [rsi + 16];
+        mov [rdi + 56], rax;
+        mov rax, [rsi + 24];
+        mov [rdi + 64], rax;
+        xor rax, rax;                    // LPV_MTS_OK
+        ret;
+      }
+    }
 }

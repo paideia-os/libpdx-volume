@@ -1,0 +1,214 @@
+// tests/test_mount_table_normalise_path.pdx: direct output checks for mount_table_normalise_path.
+// find_by_path tests cannot catch a normaliser bug that writer and reader share. Returns 0 on
+// pass, else the failing case ordinal.
+module TestMountTableNormalisePath = structure {
+
+  pub let tmnp_s_root   : [u8; 2] = "/\0"
+  pub let tmnp_s_messy  : [u8; 9] = "//a//b//\0"
+  pub let tmnp_s_triple : [u8; 4] = "///\0"
+  pub let tmnp_s_plain  : [u8; 2] = "a\0"
+  pub let tmnp_s_trail  : [u8; 4] = "/a/\0"
+  pub let tmnp_s_abc    : [u8; 4] = "abc\0"
+  pub let tmnp_e_ab     : [u8; 5] = "/a/b\0"
+  pub let tmnp_e_a      : [u8; 3] = "/a\0"
+
+  pub let mut tmnp_out : [u8; 64] = uninit @align(8)
+  pub let mut tmnp_len : u64      = uninit @align(8)
+
+  // tmnp_case(src, src_len, expect, expect_len, out_cap): 0 on pass; also checks the NUL terminator.
+  pub let tmnp_case : (u64, u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (src: u64) (src_len: u64) (expect: u64) (expect_len: u64) (out_cap: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Normalises into tmnp_out and compares status, length, bytes and NUL. rbx/r12 keep expectations across the call; r13 keeps out_cap.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, rdx;
+        mov r12, rcx;
+        mov r13, r8;
+        lea rdx, [rip + tmnp_out];
+        mov rcx, r13;
+        lea r8, [rip + tmnp_len];
+        call mount_table_normalise_path;
+        cmp rax, 0;
+        jne tmnp_cs_fail;
+        lea r11, [rip + tmnp_len];
+        mov rax, [r11 + 0];
+        cmp rax, r12;
+        jne tmnp_cs_fail;
+        lea r10, [rip + tmnp_out];
+        xor r9, r9;
+      tmnp_cs_scan:
+        cmp r9, r12;
+        jae tmnp_cs_nul;
+        xor rax, rax;
+        mov_b rax, [r10 + r9 * 1];
+        xor rcx, rcx;
+        mov_b rcx, [rbx + r9 * 1];
+        cmp rax, rcx;
+        jne tmnp_cs_fail;
+        add r9, 1;
+        jmp tmnp_cs_scan;
+      tmnp_cs_nul:
+        xor rax, rax;
+        mov_b rax, [r10 + r12 * 1];
+        cmp rax, 0;
+        jne tmnp_cs_fail;
+        xor rax, rax;
+        jmp tmnp_cs_ret;
+      tmnp_cs_fail:
+        mov rax, 1;
+      tmnp_cs_ret:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      }
+    }
+
+  // tmnp_err(src_len, out_cap, expect_status): status must match and *out_len stay poisoned.
+  pub let tmnp_err : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (src_len: u64) (out_cap: u64) (expect_status: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Calls the normaliser with a chosen cap; checks the status and that out_len was not written. rbx holds the expected status across the call; r12/r13 are parity spacers.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, rdx;
+        mov rax, 0xFFFFFFFFFFFFFFFF;
+        lea r11, [rip + tmnp_len];
+        mov [r11 + 0], rax;
+        mov rcx, rsi;
+        mov rsi, rdi;
+        lea rdi, [rip + tmnp_s_abc];
+        lea rdx, [rip + tmnp_out];
+        lea r8, [rip + tmnp_len];
+        call mount_table_normalise_path;
+        cmp rax, rbx;
+        jne tmnp_er_fail;
+        mov r10, 0xFFFFFFFFFFFFFFFF;
+        lea r11, [rip + tmnp_len];
+        mov rax, [r11 + 0];
+        cmp rax, r10;
+        jne tmnp_er_fail;
+        xor rax, rax;
+        jmp tmnp_er_ret;
+      tmnp_er_fail:
+        mov rax, 1;
+      tmnp_er_ret:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      }
+    }
+
+  pub let test_mount_table_normalise_path_run : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Runs the normaliser cases; nothing is carried across calls and sub rsp,8 aligns them.",
+      block: {
+        sub rsp, 8;
+
+        lea rdi, [rip + tmnp_s_root];
+        mov rsi, 1;
+        lea rdx, [rip + tmnp_s_root];
+        mov rcx, 1;
+        mov r8, 64;
+        call tmnp_case;
+        cmp rax, 0;
+        jne tmnp_c1_fail;
+
+        lea rdi, [rip + tmnp_s_messy];
+        mov rsi, 8;
+        lea rdx, [rip + tmnp_e_ab];
+        mov rcx, 4;
+        mov r8, 64;
+        call tmnp_case;
+        cmp rax, 0;
+        jne tmnp_c2_fail;
+
+        lea rdi, [rip + tmnp_s_triple];
+        mov rsi, 3;
+        lea rdx, [rip + tmnp_s_root];
+        mov rcx, 1;
+        mov r8, 64;
+        call tmnp_case;
+        cmp rax, 0;
+        jne tmnp_c3_fail;
+
+        lea rdi, [rip + tmnp_s_plain];
+        mov rsi, 1;
+        lea rdx, [rip + tmnp_s_plain];
+        mov rcx, 1;
+        mov r8, 64;
+        call tmnp_case;
+        cmp rax, 0;
+        jne tmnp_c4_fail;
+
+        lea rdi, [rip + tmnp_s_trail];
+        mov rsi, 3;
+        lea rdx, [rip + tmnp_e_a];
+        mov rcx, 2;
+        mov r8, 64;
+        call tmnp_case;
+        cmp rax, 0;
+        jne tmnp_c5_fail;
+
+        mov rdi, 0;
+        mov rsi, 64;
+        mov rdx, 5;
+        call tmnp_err;
+        cmp rax, 0;
+        jne tmnp_c6_fail;
+
+        mov rdi, 3;
+        mov rsi, 3;
+        mov rdx, 4;
+        call tmnp_err;
+        cmp rax, 0;
+        jne tmnp_c7_fail;
+
+        // Smallest legal cap is src_len + 1.
+        lea rdi, [rip + tmnp_s_abc];
+        mov rsi, 3;
+        lea rdx, [rip + tmnp_s_abc];
+        mov rcx, 3;
+        mov r8, 4;
+        call tmnp_case;
+        cmp rax, 0;
+        jne tmnp_c8_fail;
+
+        xor rax, rax;
+        jmp tmnp_run_ret;
+      tmnp_c1_fail:
+        mov rax, 1;
+        jmp tmnp_run_ret;
+      tmnp_c2_fail:
+        mov rax, 2;
+        jmp tmnp_run_ret;
+      tmnp_c3_fail:
+        mov rax, 3;
+        jmp tmnp_run_ret;
+      tmnp_c4_fail:
+        mov rax, 4;
+        jmp tmnp_run_ret;
+      tmnp_c5_fail:
+        mov rax, 5;
+        jmp tmnp_run_ret;
+      tmnp_c6_fail:
+        mov rax, 6;
+        jmp tmnp_run_ret;
+      tmnp_c7_fail:
+        mov rax, 7;
+        jmp tmnp_run_ret;
+      tmnp_c8_fail:
+        mov rax, 8;
+      tmnp_run_ret:
+        add rsp, 8;
+        ret;
+      }
+    }
+}
