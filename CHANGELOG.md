@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- `PDXB_OK` in `pdxb_checksum.pdx` is private; `pdxb_superblock.pdx` owns it (strict binding, paideia-os#2740).
 - `xor` before `mov_b` loads in `pdxb_quota.pdx` (two) and `vol_snapshot.pdx`; `mov_b` leaves the upper register bits intact.
 
 ## 1.1.10 — 2026-10-13 (PFS-14 / paideia-os#2732: pdxb_block_encrypt / _decrypt real bodies)

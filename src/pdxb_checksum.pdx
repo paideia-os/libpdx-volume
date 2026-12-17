@@ -94,7 +94,7 @@ module PdxbChecksum = structure {
   // Status codes -- 0 = OK convention every other module in this repo
   // uses. Reserved in the LPV_PDXB_* band (see src/lpv_errors.pdx
   // M1-004 for the full band map).
-  pub let PDXB_OK               : u64 = 0
+  let PDXB_OK               : u64 = 0
   pub let PDXB_ERR_CRC_MISMATCH : u64 = 5
 
   // ==========================================================================
