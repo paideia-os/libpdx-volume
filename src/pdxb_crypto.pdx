@@ -1,191 +1,75 @@
-// src/pdxb_crypto.pdx — libpdx-volume.M5-001 (#29)
-// PdxbCrypto: KEK/DEK client-side helpers over paideia-as's
-// ChaCha20-Poly1305 AEAD and Argon2id KDF stdlib intrinsics.
+// src/pdxb_crypto.pdx -- PdxbCrypto: KEK/DEK helpers and the PDXB-BLK-v1 per-block AEAD.
+// paideia-os design/pdxfs/block-crypto-contract.md owns the construction; this file implements it.
 //
-// -----------------------------------------------------------------------------
-// Intrinsics available in paideia-as v0.28.0 (crypto.pdx)
-// -----------------------------------------------------------------------------
+// Primitives are paideia-as intrinsics reached through module-local traits: the elaborator
+// dispatches on the literal (trait, method) names at the call site. Thunk status: 0 OK,
+// -1 bad param, -2 bad length, -3 authentication failed, -4 primitive, -5 buffer too small.
 //
-// From tools/paideia-as/crates/paideia-stdlib/pdx/crypto.pdx:
-//
-//   trait Argon2id {
-//     fn derive(params_ptr, out_ptr, out_len) -> i64 !{crypto, mem} @{paideia.crypto};
-//   }
-//   trait ChaCha20Poly1305 {
-//     fn seal(params, plaintext_ptr, plaintext_len, out_ptr, out_cap,
-//             written_ptr) -> i64 !{crypto, mem} @{paideia.crypto};
-//     fn open(params, sealed_ptr, sealed_len, out_ptr, out_cap,
-//             written_ptr) -> i64 !{crypto, mem} @{paideia.crypto};
-//   }
-//
-// Return codes shared across all crypto FFI thunks:
-//    0  OK
-//   -1  InvalidParam
-//   -2  InvalidLength
-//   -3  AuthenticationFailed (AEAD open only)
-//   -4  Primitive-internal failure
-//   -5  BufferTooSmall
-//
-// Argon2idParamsC layout (Rust `#[repr(C)]`, all pointers 8 B):
-//   password_ptr, password_len, salt_ptr, salt_len, secret_ptr,
-//   secret_len, ad_ptr, ad_len (8 pointer/len slots = 64 B),
-//   m_cost_kib (u32), t_cost (u32), p_cost (u32), _reserved (u32)
-//   = 64 + 16 = 80 bytes total.
-//
-// AeadParamsC layout:
-//   key_ptr, nonce_ptr, aad_ptr, aad_len = 4 u64 slots = 32 bytes.
-//
-// -----------------------------------------------------------------------------
-// KIND_KEK -- kernel side does not exist yet
-// -----------------------------------------------------------------------------
-//
-// KIND_KEK (Key-Encryption-Key handle, sealed under a hardware
-// root-of-trust) is the kernel-side capability kind that will
-// eventually hold a wrapped 32-byte KEK. At this landing there is no
-// such kind in paideia-os -- the client helpers below take raw
-// key/salt/nonce POINTERS, following pdxb_sign_superblock's own
-// established "raw pointer, not cap slot" discipline (design/
-// architecture.md §8.2). A `KIND_KEK`-aware wrapper can be layered
-// on top later once (a) the kernel cap kind lands and (b) this
-// library adds its first cap-invoke call. Follow-up filed against
-// paideia-os monorepo.
-//
-// -----------------------------------------------------------------------------
-// Trait declarations -- module-local, matching pdxb_sign.pdx precedent
-// -----------------------------------------------------------------------------
-//
-// Same reasoning as src/pdxb_sign.pdx's module-local `MlDsa65` trait:
-// the elaborator's stdlib_lowering::cryptoops recipe dispatches on the
-// literal (trait_name, method_name) strings at the call site, not on
-// a cross-crate import. Both traits are redeclared here verbatim from
-// crypto.pdx.
-//
-// -----------------------------------------------------------------------------
-// paideia-as encoder notes
-// -----------------------------------------------------------------------------
-//
-//   - All wrappers pack their AeadParamsC / Argon2idParamsC into a
-//     `.bss`-resident scratch struct (one per helper), then pass its
-//     address to the intrinsic. This avoids stack manipulation and
-//     keeps every function a leaf-plus-one-call.
-//   - Cross-trait-method calls use the module-local trait syntax,
-//     matching pdxb_sign_mldsa65_raw's own plain-lambda-body form.
-//   - Label prefix `lpv_cr_`.
+// Not reentrant: parameter bundles and the AEAD frame live in module .bss.
+// Constant time: the cipher path branches only on public values (pointers, lba, gen, record
+// flags and nonce, thunk status). Key bytes are read only by the thunks and by the all-zero
+// check, which ORs the four qwords and branches once on the result.
 
 module PdxbCrypto = structure {
 
-  // Key/nonce/tag sizes.
-  pub let LPV_KEK_LEN        : u64 = 32
-  pub let LPV_DEK_LEN        : u64 = 32
-  pub let LPV_AEAD_NONCE_LEN : u64 = 12
-  pub let LPV_AEAD_TAG_LEN   : u64 = 16
-  pub let LPV_KDF_SALT_LEN   : u64 = 16
+  pub let LPV_KEK_LEN         : u64 = 32
+  pub let LPV_DEK_LEN         : u64 = 32
+  pub let LPV_AEAD_NONCE_LEN  : u64 = 12
+  pub let LPV_AEAD_TAG_LEN    : u64 = 16
+  pub let LPV_KDF_SALT_LEN    : u64 = 16
+  pub let LPV_WRAPPED_DEK_LEN : u64 = 48   // 32 ciphertext + 16 tag
 
-  // Wrapped-DEK on-disk length (32 ciphertext + 16 tag = 48).
-  pub let LPV_WRAPPED_DEK_LEN : u64 = 48
-
-  // Argon2id parameters (RFC 9106 §4 recommended profile "second
-  // generation" -- 64 MiB, 3 iterations, 1 lane).
-  pub let LPV_ARGON2_M_COST_KIB : u64 = 65536   // 64 MiB
+  // RFC 9106 §4 second recommended option: 64 MiB, 3 passes, 1 lane.
+  pub let LPV_ARGON2_M_COST_KIB : u64 = 65536
   pub let LPV_ARGON2_T_COST     : u64 = 3
   pub let LPV_ARGON2_P_COST     : u64 = 1
 
-  // Status codes (band 0x0900).
-  pub let LPV_CRYPTO_OK              : u64 = 0
-  pub let LPV_CRYPTO_ERR_NOT_IMPL    : u64 = 0x0901
-  pub let LPV_CRYPTO_ERR_KDF_FAIL    : u64 = 0x0902
-  pub let LPV_CRYPTO_ERR_AEAD_FAIL   : u64 = 0x0903
-  pub let LPV_CRYPTO_ERR_TAG_MISMATCH : u64 = 0x0904
-  pub let LPV_CRYPTO_ERR_BAD_KEY_LEN : u64 = 0x0905
-  // PFS-14 (paideia-os #2732) additions.  Dispatch-brief named
-  // LPV_CRYPTO_ERR_SYSCALL = 0x0902 but 0x0902 was already KDF_FAIL
-  // from v1.1.0 (M5-001 #29) -- the brief did not account for the
-  // existing band.  Allocating 0x0906+ here keeps the v1.0.x
-  // numeric-stability contract (see src/lpv_errors.pdx §Compatibility
-  // posture) and gives distinct sentinels to the three failure
-  // classes pdxb_block_encrypt / _decrypt now surface.
-  pub let LPV_CRYPTO_ERR_SYSCALL     : u64 = 0x0906  // kernel syscall rejected the page / mode / shuffle
-  pub let LPV_CRYPTO_ERR_NO_DEK      : u64 = 0x0907  // library .bss has no cached dek_row_id (passphrase_wire never ran)
-  pub let LPV_CRYPTO_ERR_LBA_EXHAUSTED : u64 = 0x0908 // lba >= 2^48 (PFS-05 §4.2 nonce birthday-bound fail-safe)
+  // Status codes, band 0x0900. Numbers never move.
+  pub let LPV_CRYPTO_OK                : u64 = 0
+  pub let LPV_CRYPTO_ERR_NOT_IMPL      : u64 = 0x0901   // retired
+  pub let LPV_CRYPTO_ERR_KDF_FAIL      : u64 = 0x0902
+  pub let LPV_CRYPTO_ERR_AEAD_FAIL     : u64 = 0x0903
+  pub let LPV_CRYPTO_ERR_TAG_MISMATCH  : u64 = 0x0904
+  pub let LPV_CRYPTO_ERR_BAD_KEY_LEN   : u64 = 0x0905   // all-zero key: what an unset key buffer holds
+  pub let LPV_CRYPTO_ERR_SYSCALL       : u64 = 0x0906   // sys_dek_apply refused the frame, or predates v2
+  pub let LPV_CRYPTO_ERR_NO_DEK        : u64 = 0x0907
+  pub let LPV_CRYPTO_ERR_LBA_EXHAUSTED : u64 = 0x0908   // lba >= 2^48
+  pub let LPV_CRYPTO_ERR_GEN_RANGE     : u64 = 0x0909   // gen == 0 or gen >= 2^48
+  pub let LPV_CRYPTO_ERR_STALE         : u64 = 0x090A   // record nonce is not nonce(lba, gen)
+  pub let LPV_CRYPTO_ERR_NULL_PTR      : u64 = 0x090B
 
-  // ===========================================================================
-  // sys_dek_apply ABI constants (sysno 137, PFS-14, paideia-os #2732).
-  // See design/pdxfs/block-crypto-contract.md and
-  // src/kernel/core/syscall/sys_dek_apply_body.pdx.
-  // ===========================================================================
+  // PDXB-BLK-v1 (contract §1): nonce = LE48(lba) || LE48(gen); lba and gen are 48-bit fields.
+  pub let LPV_BLK_BYTES           : u64 = 4096
+  pub let LPV_BLK_FIELD_BITS      : u64 = 48
+  pub let LPV_BLK_KDF_LABEL       : [u8; 17] = "PDXB-block-key-1\0"
+  pub let LPV_BLK_KDF_INFO_BYTES  : u64 = 24   // label[16] || LE64(epoch)
+  pub let LPV_HKDF_EXTRACT_EXPAND : u64 = 2    // paideia-as HKDF_MODE_EXTRACT_AND_EXPAND
+
+  // sys_dek_apply (sysno 137) v2 seals and opens PDXB-BLK-v1 frames; modes 0/1 (v1 nonce) are retired.
   pub let LPV_SYSNO_DEK_APPLY   : u64 = 137
+  pub let LPV_DEK_APPLY_ENCRYPT : u64 = 2
+  pub let LPV_DEK_APPLY_DECRYPT : u64 = 3
+  pub let LPV_BLOCK_FRAME_BYTES : u64 = 4112   // block[4096] || tag[16]
+  pub let LPV_SDA_OK           : u64 = 0
+  pub let LPV_SDA_INVALID_ROW  : u64 = 1
+  pub let LPV_SDA_INVALID_PAGE : u64 = 2
+  pub let LPV_SDA_INVALID_LBA  : u64 = 3
+  pub let LPV_SDA_AEAD_FAIL    : u64 = 4
+  pub let LPV_SDA_INVALID_MODE : u64 = 5   // also a pre-v2 kernel's answer to modes 2/3
+  pub let LPV_SDA_INVALID_GEN  : u64 = 6
 
-  // Mode discriminants (first arg of sys_dek_apply after row_id / buf).
-  pub let LPV_DEK_APPLY_ENCRYPT : u64 = 0
-  pub let LPV_DEK_APPLY_DECRYPT : u64 = 1
-
-  // Per-call user buffer size: 4096 data + 16 tag = 4112.
-  pub let LPV_BLOCK_FRAME_BYTES : u64 = 4112
-
-  // SDA_* kernel-side return codes (sys_dek_apply_body §Contract).
-  pub let LPV_SDA_OK            : u64 = 0
-  pub let LPV_SDA_INVALID_ROW   : u64 = 1
-  pub let LPV_SDA_INVALID_PAGE  : u64 = 2
-  pub let LPV_SDA_INVALID_LBA   : u64 = 3
-  pub let LPV_SDA_AEAD_FAIL     : u64 = 4
-  pub let LPV_SDA_INVALID_MODE  : u64 = 5
-
-  // ===========================================================================
-  // Mount-lifetime per-volume crypto state.
-  //
-  // After sys_dek_seal (sysno 136, PFS-13) returns, mount.pdxfs's own
-  // post-return hook pushes the row_id + the volume_prefix (first 4 bytes
-  // of the superblock's kdf_salt) into this library's .bss via the
-  // setters below.  pdxb_block_encrypt / _decrypt then read these on
-  // every call.
-  //
-  // Why library .bss (as opposed to passing both on every call):
-  //   - mount.pdxfs owns one volume at a time; a per-call row_id arg
-  //     would ripple through every block-write/read site in the pdxfs
-  //     CoW path (PFS-11 downstream) with no benefit beyond redundancy.
-  //   - Single-flow discipline: the library is non-reentrant (every
-  //     other .bss scratch here -- lpv_argon2_scratch, lpv_aead_scratch
-  //     -- is single-writer by convention); PFS-14 inherits that.
-  //
-  // _lpv_dek_row_id defaults to LPV_DEK_ROW_UNSET; the setter writes a
-  // real row_id (0..15) over it; the getter / block_encrypt / _decrypt
-  // treat the sentinel as "no DEK cached" and return LPV_CRYPTO_ERR_NO_DEK
-  // without issuing the syscall.
-  // ===========================================================================
+  // The mount's KIND_DEK row (sys_dek_seal). Row 0 is valid, so .bss zero cannot mean "unset";
+  // pdxb_crypto_init stamps LPV_DEK_ROW_UNSET.
   pub let LPV_DEK_ROW_UNSET : u64 = 0xFFFFFFFFFFFFFFFF
+  pub let mut _lpv_dek_row_id : u64 = uninit @align(8)
 
-  pub let mut _lpv_dek_row_id     : u64 = uninit @align(8)
-  pub let mut _lpv_volume_prefix  : u64 = uninit @align(8)
-  // init-at-module-load is .bss zero.  Row 0 is a VALID KIND_DEK row
-  // (kind_dek.pdx _dek_table rows 0..15), so .bss zero is NOT a safe
-  // UNSET sentinel on its own.  mount.pdxfs MUST call
-  // pdxb_crypto_init() at module startup -- or before the first
-  // pdxb_block_encrypt / _decrypt call -- which stamps
-  // LPV_DEK_ROW_UNSET (0xFFFFFFFFFFFFFFFF) over the row_id slot.  The
-  // kernel-side SDA_INVALID_ROW gate catches the "init not called"
-  // regression as a secondary safety net: a fresh .bss zero row_id
-  // reaches the kernel, dek_row_valid(0) returns 0 iff row 0 is not
-  // live, and the library maps SDA_INVALID_ROW -> LPV_CRYPTO_ERR_NO_DEK
-  // -- so the fail-closed envelope stands even without init().  The
-  // init call tightens the error signal (library preflight NO_DEK) and
-  // saves the syscall round-trip.
-
-  // ===========================================================================
-  // Test-harness mock gate for sys_dek_apply (mirrors vol_kind.pdx's
-  // _lpv_vk_syscall_mock_enable / _rax pattern).
-  //
-  // When _lpv_crypto_syscall_mock_enable == 0 (production), block_encrypt
-  // / _decrypt issue the real `syscall` instruction with rax=137.  When
-  // set to 1 by a test driver, the body SKIPS the syscall and reads
-  // _lpv_crypto_syscall_mock_rax as the kernel's return value instead.
-  // ===========================================================================
+  // Test gate: with enable != 0, _lpv_dek_apply records (mode, gen) and answers mock_rax
+  // instead of issuing the syscall.
   pub let mut _lpv_crypto_syscall_mock_enable : u64 = uninit @align(8)
   pub let mut _lpv_crypto_syscall_mock_rax    : u64 = uninit @align(8)
+  pub let mut _lpv_crypto_syscall_mock_mode   : u64 = uninit @align(8)
+  pub let mut _lpv_crypto_syscall_mock_gen    : u64 = uninit @align(8)
 
-  // -------------------------------------------------------------------------
-  // Local trait declarations (see module header for the module-local
-  // dispatch rationale).
-  // -------------------------------------------------------------------------
   trait Argon2id {
     fn derive(params_ptr: u64, out_ptr: u64, out_len: u64)
       -> i64 !{crypto, mem} @{paideia.crypto};
@@ -198,13 +82,12 @@ module PdxbCrypto = structure {
             out_ptr: u64, out_cap: u64, written_ptr: u64)
       -> i64 !{crypto, mem} @{paideia.crypto};
   }
+  trait Hkdf {
+    fn sha256(params: u64, mode: u64, out_ptr: u64, out_len: u64)
+      -> i64 !{crypto, mem} @{paideia.crypto};
+  }
 
-  // -------------------------------------------------------------------------
-  // Plain lambda-body trait-call wrappers (mirror pdxb_sign_mldsa65_raw's
-  // pattern -- the ONLY way to reach the stdlib_lowering trait-call
-  // recipe is a call expression at a lambda-body / tail-expression
-  // position, per src/pdxb_sign.pdx's module header).
-  // -------------------------------------------------------------------------
+  // The trait-call recipe is reachable only from a lambda-body call expression.
   pub let pdxb_crypto_argon2id_raw : (u64, u64, u64) -> i64 !{crypto, mem} @{paideia.crypto} =
     fn (params_ptr: u64, out_ptr: u64, out_len: u64) ->
       Argon2id::derive(params_ptr, out_ptr, out_len)
@@ -221,55 +104,36 @@ module PdxbCrypto = structure {
       ChaCha20Poly1305::open(params, sealed_ptr, sealed_len,
                               out_ptr, out_cap, written_ptr)
 
-  // -------------------------------------------------------------------------
-  // Per-helper .bss scratch structs (one Argon2idParamsC + one
-  // AeadParamsC + one `written` u64 out-slot). Making these
-  // .bss-resident rather than stack-allocated keeps every wrapper a
-  // pure leaf (no frame manipulation), at the cost of NOT being
-  // reentrant -- two threads calling pdxb_kek_derive simultaneously
-  // will race on `lpv_argon2_scratch`. This matches libpdx-volume's
-  // overall non-reentrant discipline (every other .bss scratch in the
-  // library, e.g. tpr_lcg_state, is single-writer by convention).
-  // -------------------------------------------------------------------------
+  pub let pdxb_crypto_hkdf_raw : (u64, u64, u64, u64) -> i64 !{crypto, mem} @{paideia.crypto} =
+    fn (params: u64, mode: u64, out_ptr: u64, out_len: u64) ->
+      Hkdf::sha256(params, mode, out_ptr, out_len)
 
-  // Argon2idParamsC: 8 pointer/len slots (64 B) + 4 u32 config (16 B) = 80 B.
+  // Argon2idParamsC: 8 pointer/len slots + 4 u32 config = 80 B.
   pub let mut lpv_argon2_scratch : [u8; 80] = uninit @align(8)
-
-  // AeadParamsC: 4 u64 slots = 32 B.
+  // AeadParamsC {key_ptr, nonce_ptr, aad_ptr, aad_len}.
   pub let mut lpv_aead_scratch : [u8; 32] = uninit @align(8)
-
-  // Written-length out-slot for seal/open.
   pub let mut lpv_written_scratch : u64 = uninit @align(8)
+  // HkdfParamsC {salt_ptr, salt_len, ikm_ptr, ikm_len, info_ptr, info_len}.
+  pub let mut _lpv_hkdf_params : [u8; 48] = uninit @align(8)
+  pub let mut _lpv_hkdf_info   : [u8; 24] = uninit @align(8)
+  // Block path: derived nonce, the record's nonce and flags, and the AEAD frame (ciphertext || tag).
+  // None of them ever holds key or plaintext bytes.
+  pub let mut _lpv_blk_nonce     : [u8; 16] = uninit @align(8)
+  pub let mut _lpv_blk_rec_nonce : [u8; 16] = uninit @align(8)
+  pub let mut _lpv_blk_rec_flags : u64 = uninit @align(8)
+  pub let mut _lpv_blk_frame     : [u8; 4112] = uninit @align(8)
 
   // ==========================================================================
-  // pdxb_kek_derive(passphrase_ptr, passphrase_len, salt_ptr, salt_len,
-  //                 out_kek_ptr) -> u64
-  //
-  // Populates lpv_argon2_scratch with the caller's password + salt +
-  // NULL secret + NULL AD + RFC 9106 recommended profile params, then
-  // calls Argon2id::derive to write 32 bytes into out_kek_ptr. Returns
-  // LPV_CRYPTO_OK on success or LPV_CRYPTO_ERR_KDF_FAIL on any
-  // intrinsic error.
-  //
-  // Argon2idParamsC layout (verified against
-  // tools/paideia-as/crates/paideia-as-crypto/src/ffi/mod.rs):
-  //   [+0]  password_ptr  u64
-  //   [+8]  password_len  u64
-  //   [+16] salt_ptr      u64
-  //   [+24] salt_len      u64
-  //   [+32] secret_ptr    u64  (0 = NULL)
-  //   [+40] secret_len    u64
-  //   [+48] ad_ptr        u64  (0 = NULL)
-  //   [+56] ad_len        u64
-  //   [+64] m_cost_kib    u32
-  //   [+68] t_cost        u32
-  //   [+72] p_cost        u32
-  //   [+76] _reserved     u32  (MUST be 0)
+  // KEK and DEK (contract §3.2).
   // ==========================================================================
+
+  // pdxb_kek_derive(passphrase_ptr, passphrase_len, salt_ptr, salt_len, out_kek_ptr) -> u64
+  //   Argon2id, RFC 9106 second option, into 32 bytes at out_kek_ptr. Argon2idParamsC is
+  //   paideia-as-crypto `ffi/mod.rs`'s. KDF_FAIL on any intrinsic error.
   pub let pdxb_kek_derive : (u64, u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
     fn (passphrase_ptr: u64) (passphrase_len: u64) (salt_ptr: u64) (salt_len: u64) (out_kek_ptr: u64) -> unsafe {
       effects: {crypto, mem}, capabilities: {paideia.crypto},
-      justification: "libpdx-volume.M5-001 (#29): pdxb_kek_derive real body. Populate lpv_argon2_scratch: [+0]=password_ptr (rdi), [+8]=password_len (rsi), [+16]=salt_ptr (rdx), [+24]=salt_len (rcx), [+32,+40]=0/0 (no secret), [+48,+56]=0/0 (no AD), [+64]=65536 (m_cost_kib as u32), [+68]=3 (t_cost), [+72]=1 (p_cost), [+76]=0 (_reserved). Marshal args for pdxb_crypto_argon2id_raw(params_ptr=&scratch, out_ptr=out_kek_ptr (r8), out_len=32). Save r8 into r12 across the call since we need out_kek_ptr after the SysV shuffle for the return path -- actually no, we return in rax from the intrinsic directly. call pdxb_crypto_argon2id_raw; cmp rax,0; jne kdf_fail; xor rax,rax; ret. kdf_fail: mov rax,0x0902; ret. Uses lea r11,[rip+lpv_argon2_scratch] for the scratch address. mov_d for u32 stores. No add reg,[mem]; only cmp. Labels prefixed lpv_cr_kd_. push/pop r12 to preserve nothing across the call (r12 is not used post-call; deleted).",
+      justification: "Stages Argon2idParamsC in module scratch with the frozen cost profile, so every tool derives the same KEK. No secret and no AD.",
       block: {
         // Populate scratch struct.
         lea r11, [rip + lpv_argon2_scratch];
@@ -299,6 +163,7 @@ module PdxbCrypto = structure {
         mov rsi, r8;                     // out_ptr = out_kek_ptr
         mov rdx, 32;                     // out_len = LPV_KEK_LEN
 
+        // rsp%16 == 8 here on purpose: the 3-arg wrapper pushes two qwords, so the thunk is aligned.
         call pdxb_crypto_argon2id_raw;
 
         cmp rax, 0;
@@ -313,30 +178,13 @@ module PdxbCrypto = structure {
       }
     }
 
-  // ==========================================================================
   // pdxb_dek_wrap(kek_ptr, dek_ptr, nonce_ptr, out_wrapped_ptr) -> u64
-  //
-  // ChaCha20-Poly1305 seal: takes a 32-byte KEK (as raw ptr, NOT a
-  // kek_slot cap -- see module header rationale), the 32-byte DEK to
-  // wrap, and a 12-byte nonce; writes 48 bytes (32 ct + 16 tag) at
-  // out_wrapped_ptr.
-  //
-  // AeadParamsC layout: key_ptr, nonce_ptr, aad_ptr=NULL, aad_len=0
-  // (no AAD for DEK wrap).
-  //
-  // Signature deviation from the M5-001 issue brief: the brief names
-  // `kek_slot` (a KEK cap slot). Same rationale as pdxb_sign_superblock's
-  // `seed_ptr` (design/architecture.md §8.2) applies here -- KIND_KEK
-  // does not exist kernel-side yet and this library issues zero
-  // cap-invoke calls by established discipline. Signature takes
-  // `kek_ptr` (a raw 32-byte KEK pointer) so the helper is usable
-  // TODAY; a KIND_KEK-aware wrapper is a future landing once both
-  // blockers close.
-  // ==========================================================================
+  //   ChaCha20-Poly1305 seal of the 32-byte DEK into 48 bytes (ct || tag), no AAD. The KEK is a raw
+  //   pointer, not a KIND_KEK slot: this library issues no cap-invoke (design/architecture.md §8.2).
   pub let pdxb_dek_wrap : (u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
     fn (kek_ptr: u64) (dek_ptr: u64) (nonce_ptr: u64) (out_wrapped_ptr: u64) -> unsafe {
       effects: {crypto, mem}, capabilities: {paideia.crypto},
-      justification: "libpdx-volume.M5-001 (#29): pdxb_dek_wrap real body. Populate lpv_aead_scratch: [+0]=kek_ptr (rdi), [+8]=nonce_ptr (rdx), [+16]=0 (aad_ptr=NULL), [+24]=0 (aad_len=0). Marshal args for pdxb_crypto_seal_raw(params=&scratch, plaintext_ptr=dek_ptr, plaintext_len=32, out_ptr=out_wrapped_ptr, out_cap=48, written_ptr=&lpv_written_scratch). SysV shuffle for the 6-arg call: rdi=params, rsi=plaintext_ptr, rdx=32, rcx=out_ptr, r8=48, r9=written_ptr. Since the caller's rsi=dek_ptr and rdx=nonce_ptr and rcx=out_wrapped_ptr, and we need dek_ptr in rsi (already there) but rdx becomes 32 (currently nonce_ptr, already stored in scratch so safe to overwrite) and rcx becomes out_wrapped_ptr (already there but is the destination), and out_wrapped_ptr is also caller's rcx... shuffle carefully: save out_wrapped_ptr to r10 first, then set rdi=scratch, rdx=32, rcx=out_wrapped_ptr (from r10), r8=48, r9=&written_scratch. call pdxb_crypto_seal_raw. On rax != 0, return LPV_CRYPTO_ERR_AEAD_FAIL (0x0903). Else return LPV_CRYPTO_OK. Labels prefixed lpv_cr_wr_. No add reg,[mem].",
+      justification: "Stages AeadParamsC (no AAD) in module scratch and seals the DEK. The sub rsp, 8 aligns the call, because the 6-arg wrapper pushes an odd number of qwords.",
       block: {
         // Save out_wrapped_ptr before we clobber rcx.
         mov r10, rcx;                    // r10 = out_wrapped_ptr
@@ -358,7 +206,9 @@ module PdxbCrypto = structure {
         mov r8, 48;                      // out_cap = LPV_WRAPPED_DEK_LEN
         lea r9, [rip + lpv_written_scratch];
 
+        sub rsp, 8;                      // rsp%16 == 0 at the call
         call pdxb_crypto_seal_raw;
+        add rsp, 8;
 
         cmp rax, 0;
         jne lpv_cr_wr_fail;
@@ -372,17 +222,12 @@ module PdxbCrypto = structure {
       }
     }
 
-  // ==========================================================================
   // pdxb_dek_unwrap(kek_ptr, wrapped_ptr, nonce_ptr, out_dek_ptr) -> u64
-  //
-  // Inverse of pdxb_dek_wrap. On tag mismatch (intrinsic -3) returns
-  // LPV_CRYPTO_ERR_TAG_MISMATCH -- caller can distinguish this from a
-  // generic AEAD failure.
-  // ==========================================================================
+  //   Inverse of pdxb_dek_wrap. TAG_MISMATCH (intrinsic -3) is told apart from AEAD_FAIL.
   pub let pdxb_dek_unwrap : (u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
     fn (kek_ptr: u64) (wrapped_ptr: u64) (nonce_ptr: u64) (out_dek_ptr: u64) -> unsafe {
       effects: {crypto, mem}, capabilities: {paideia.crypto},
-      justification: "libpdx-volume.M5-001 (#29): pdxb_dek_unwrap real body. Same scratch-populate + SysV shuffle as pdxb_dek_wrap, but calls open_raw. sealed_len = 48 (32 ct + 16 tag); out_cap = 32 (recovered DEK). After the call: cmp rax,0 (OK), cmp rax,-3 (tag mismatch). The intrinsic returns i64 -3 = 0xFFFFFFFFFFFFFFFD. Stage the comparand via MOVABS: mov r10,0xFFFFFFFFFFFFFFFD; cmp rax,r10; je tag_mismatch. Else if rax != 0, generic AEAD fail. Labels prefixed lpv_cr_uw_.",
+      justification: "Mirror of pdxb_dek_wrap over open_raw, with the same alignment. The intrinsic's -3 is a tag mismatch; any other nonzero result is a generic AEAD failure.",
       block: {
         mov r10, rcx;                    // r10 = out_dek_ptr
 
@@ -400,7 +245,9 @@ module PdxbCrypto = structure {
         mov r8, 32;                      // out_cap = LPV_DEK_LEN
         lea r9, [rip + lpv_written_scratch];
 
+        sub rsp, 8;                      // rsp%16 == 0 at the call
         call pdxb_crypto_open_raw;
+        add rsp, 8;
 
         cmp rax, 0;
         je  lpv_cr_uw_ok;
@@ -424,57 +271,359 @@ module PdxbCrypto = structure {
     }
 
   // ==========================================================================
-  // pdxb_crypto_init() -> ()
-  //
-  // Mount-time + module-load init.  Stamps LPV_DEK_ROW_UNSET
-  // (0xFFFFFFFFFFFFFFFF) over _lpv_dek_row_id, zero over
-  // _lpv_volume_prefix, and zeros the test-mock pair for good measure.
-  // Idempotent.  mount.pdxfs's startup hook calls this once per volume
-  // mount; the sibling setters below install real values after
-  // sys_dek_seal returns.
+  // PDXB-BLK-v1, key in hand (contract §2.1).
   // ==========================================================================
+
+  // pdxb_block_key_derive(dek_ptr, uuid_ptr, epoch, out_key_ptr) -> u64
+  //   K_blk = HKDF-SHA256(salt = uuid[16], ikm = DEK[32], info = label || LE64(epoch)), 32 bytes.
+  //   On any error after the out_key_ptr NULL check, out_key_ptr[0, 32) is zeroed.
+  pub let pdxb_block_key_derive : (u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (dek_ptr: u64) (uuid_ptr: u64) (epoch: u64) (out_key_ptr: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Stage HkdfParamsC and info, then one extract-and-expand call. An all-zero DEK is refused by an OR over its qwords, the only read of key bytes here. rbx keeps out_key_ptr across the call and its push aligns rsp.",
+      block: {
+        push rbx;
+
+        cmp rcx, 0;
+        je lpv_cr_bk_null_out;
+        mov rbx, rcx;
+        cmp rdi, 0;
+        je lpv_cr_bk_null;
+        cmp rsi, 0;
+        je lpv_cr_bk_null;
+
+        mov rax, [rdi + 0];
+        mov r10, [rdi + 8];
+        or rax, r10;
+        mov r10, [rdi + 16];
+        or rax, r10;
+        mov r10, [rdi + 24];
+        or rax, r10;
+        cmp rax, 0;
+        je lpv_cr_bk_zero_key;
+
+        lea r11, [rip + _lpv_hkdf_info];
+        lea r10, [rip + LPV_BLK_KDF_LABEL];
+        mov rax, [r10 + 0];
+        mov [r11 + 0], rax;
+        mov rax, [r10 + 8];
+        mov [r11 + 8], rax;
+        mov [r11 + 16], rdx;             // LE64(epoch)
+
+        lea r10, [rip + _lpv_hkdf_params];
+        mov [r10 + 0], rsi;              // salt = uuid
+        mov rax, 16;
+        mov [r10 + 8], rax;
+        mov [r10 + 16], rdi;             // ikm = DEK
+        mov rax, 32;
+        mov [r10 + 24], rax;
+        mov [r10 + 32], r11;             // info
+        mov rax, 24;                     // LPV_BLK_KDF_INFO_BYTES
+        mov [r10 + 40], rax;
+
+        mov rdi, r10;
+        mov rsi, 2;                      // LPV_HKDF_EXTRACT_EXPAND
+        mov rdx, rbx;
+        mov rcx, 32;
+        call pdxb_crypto_hkdf_raw;
+        cmp rax, 0;
+        je lpv_cr_bk_out;
+        mov rax, 0x0902;                 // LPV_CRYPTO_ERR_KDF_FAIL
+        jmp lpv_cr_bk_fail;
+
+      lpv_cr_bk_zero_key:
+        mov rax, 0x0905;                 // LPV_CRYPTO_ERR_BAD_KEY_LEN
+        jmp lpv_cr_bk_fail;
+      lpv_cr_bk_null:
+        mov rax, 0x090B;                 // LPV_CRYPTO_ERR_NULL_PTR
+      lpv_cr_bk_fail:
+        xor r10, r10;
+        mov [rbx + 0], r10;
+        mov [rbx + 8], r10;
+        mov [rbx + 16], r10;
+        mov [rbx + 24], r10;
+        jmp lpv_cr_bk_out;
+      lpv_cr_bk_null_out:
+        mov rax, 0x090B;
+      lpv_cr_bk_out:
+        pop rbx;
+        ret
+      }
+    }
+
+  // pdxb_block_nonce(lba, gen, out_ptr) -> u64
+  //   out[0, 16) = LE48(lba) || LE48(gen) || 0[4]. Gates: NULL_PTR, LBA_EXHAUSTED, GEN_RANGE.
+  pub let pdxb_block_nonce : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (lba: u64) (gen: u64) (out_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Leaf. Every range gate precedes the first store, so the two 48-bit fields cannot overlap; the gen store at +6 overwrites the two zero high bytes of the lba store.",
+      block: {
+        cmp rdx, 0;
+        je lpv_cr_bn_null;
+        mov rax, rdi;
+        shr rax, 48;
+        cmp rax, 0;
+        jne lpv_cr_bn_lba;
+        cmp rsi, 0;
+        je lpv_cr_bn_gen;
+        mov rax, rsi;
+        shr rax, 48;
+        cmp rax, 0;
+        jne lpv_cr_bn_gen;
+
+        xor rax, rax;
+        mov [rdx + 8], rax;
+        mov [rdx + 0], rdi;
+        mov [rdx + 6], rsi;
+        ret;
+
+      lpv_cr_bn_null:
+        mov rax, 0x090B;                 // LPV_CRYPTO_ERR_NULL_PTR
+        ret;
+      lpv_cr_bn_lba:
+        mov rax, 0x0908;                 // LPV_CRYPTO_ERR_LBA_EXHAUSTED
+        ret;
+      lpv_cr_bn_gen:
+        mov rax, 0x0909;                 // LPV_CRYPTO_ERR_GEN_RANGE
+        ret;
+      }
+    }
+
+  // pdxb_block_encrypt(key_ptr, block_ptr, lba, gen, rec_ptr) -> u64
+  //   Seals block[0, 4096) in place under K_blk and writes the whole 32-byte record (flags 0).
+  //   On any error the block and the record are unchanged.
+  pub let pdxb_block_encrypt : (u64, u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (key_ptr: u64) (block_ptr: u64) (lba: u64) (gen: u64) (rec_ptr: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Seal into _lpv_blk_frame, then copy the ciphertext back and pack nonce and tag, so a failure writes nothing the caller owns. rbx/r12/r13 keep key/block/record across calls; three pushes align rsp.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, rdi;
+        mov r12, rsi;
+        mov r13, r8;
+
+        cmp rbx, 0;
+        je lpv_cr_be_null;
+        cmp r12, 0;
+        je lpv_cr_be_null;
+        cmp r13, 0;
+        je lpv_cr_be_null;
+
+        mov rdi, rdx;
+        mov rsi, rcx;
+        lea rdx, [rip + _lpv_blk_nonce];
+        call pdxb_block_nonce;
+        cmp rax, 0;
+        jne lpv_cr_be_out;
+
+        mov rax, [rbx + 0];
+        mov r10, [rbx + 8];
+        or rax, r10;
+        mov r10, [rbx + 16];
+        or rax, r10;
+        mov r10, [rbx + 24];
+        or rax, r10;
+        cmp rax, 0;
+        je lpv_cr_be_zero_key;
+
+        lea rdi, [rip + lpv_aead_scratch];
+        mov [rdi + 0], rbx;
+        lea r10, [rip + _lpv_blk_nonce];
+        mov [rdi + 8], r10;
+        xor rax, rax;
+        mov [rdi + 16], rax;             // no AAD: nonce and key carry the context
+        mov [rdi + 24], rax;
+        mov rsi, r12;
+        mov rdx, 4096;
+        lea rcx, [rip + _lpv_blk_frame];
+        mov r8, 4112;
+        lea r9, [rip + lpv_written_scratch];
+        call pdxb_crypto_seal_raw;
+        cmp rax, 0;
+        jne lpv_cr_be_aead;
+
+        mov rdi, r12;
+        lea rsi, [rip + _lpv_blk_frame];
+        mov rcx, 512;
+        cld;
+        rep_movsq;
+
+        lea rdi, [rip + _lpv_blk_nonce];
+        lea rsi, [rip + _lpv_blk_frame];
+        add rsi, 4096;                   // tag
+        xor rdx, rdx;                    // flags: committed
+        mov rcx, r13;
+        call pdxb_block_meta_record_pack;
+        jmp lpv_cr_be_out;
+
+      lpv_cr_be_aead:
+        mov rax, 0x0903;                 // LPV_CRYPTO_ERR_AEAD_FAIL
+        jmp lpv_cr_be_out;
+      lpv_cr_be_zero_key:
+        mov rax, 0x0905;                 // LPV_CRYPTO_ERR_BAD_KEY_LEN
+        jmp lpv_cr_be_out;
+      lpv_cr_be_null:
+        mov rax, 0x090B;                 // LPV_CRYPTO_ERR_NULL_PTR
+      lpv_cr_be_out:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // pdxb_block_decrypt(key_ptr, block_ptr, lba, gen, rec_ptr) -> u64
+  //   gen is the generation the reader expects (contract §4.4). OK leaves plaintext in the block;
+  //   every other result, except a NULL block, leaves it zeroed.
+  pub let pdxb_block_decrypt : (u64, u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (key_ptr: u64) (block_ptr: u64) (lba: u64) (gen: u64) (rec_ptr: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Refuse a FREE record (contract 4.3) or one not sealed for (lba, gen), then open ciphertext||tag from _lpv_blk_frame into the block. The nonce compare reads public bytes; the tag compare is the thunk's. Three pushes align rsp.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, rdi;
+        mov r12, rsi;
+        mov r13, r8;
+
+        cmp r12, 0;
+        je lpv_cr_bd_null_block;
+        cmp rbx, 0;
+        je lpv_cr_bd_null;
+        cmp r13, 0;
+        je lpv_cr_bd_null;
+
+        mov rdi, rdx;
+        mov rsi, rcx;
+        lea rdx, [rip + _lpv_blk_nonce];
+        call pdxb_block_nonce;
+        cmp rax, 0;
+        jne lpv_cr_bd_fail;
+
+        mov rax, [rbx + 0];
+        mov r10, [rbx + 8];
+        or rax, r10;
+        mov r10, [rbx + 16];
+        or rax, r10;
+        mov r10, [rbx + 24];
+        or rax, r10;
+        cmp rax, 0;
+        je lpv_cr_bd_zero_key;
+
+        mov rdi, r13;
+        lea rsi, [rip + _lpv_blk_rec_nonce];
+        lea rdx, [rip + _lpv_blk_frame];
+        add rdx, 4096;                   // the record's tag follows the ciphertext
+        lea rcx, [rip + _lpv_blk_rec_flags];
+        call pdxb_block_meta_record_unpack;
+
+        mov rdi, r13;
+        call pdxb_block_meta_record_is_free;
+        cmp rax, 0;
+        jne lpv_cr_bd_tag;
+
+        lea r10, [rip + _lpv_blk_nonce];
+        lea r11, [rip + _lpv_blk_rec_nonce];
+        mov rax, [r10 + 0];
+        mov rcx, [r11 + 0];
+        cmp rax, rcx;
+        jne lpv_cr_bd_stale;
+        mov rax, [r10 + 4];              // bytes 4..12
+        mov rcx, [r11 + 4];
+        cmp rax, rcx;
+        jne lpv_cr_bd_stale;
+
+        lea rdi, [rip + _lpv_blk_frame];
+        mov rsi, r12;
+        mov rcx, 512;
+        cld;
+        rep_movsq;
+
+        lea rdi, [rip + lpv_aead_scratch];
+        mov [rdi + 0], rbx;
+        lea r10, [rip + _lpv_blk_nonce];
+        mov [rdi + 8], r10;
+        xor rax, rax;
+        mov [rdi + 16], rax;
+        mov [rdi + 24], rax;
+        lea rsi, [rip + _lpv_blk_frame];
+        mov rdx, 4112;
+        mov rcx, r12;
+        mov r8, 4096;
+        lea r9, [rip + lpv_written_scratch];
+        call pdxb_crypto_open_raw;
+        cmp rax, 0;
+        je lpv_cr_bd_out;
+        mov r10, 0xFFFFFFFFFFFFFFFD;     // thunk -3: authentication failed
+        cmp rax, r10;
+        je lpv_cr_bd_tag;
+        mov rax, 0x0903;                 // LPV_CRYPTO_ERR_AEAD_FAIL
+        jmp lpv_cr_bd_fail;
+
+      lpv_cr_bd_tag:
+        mov rax, 0x0904;                 // LPV_CRYPTO_ERR_TAG_MISMATCH
+        jmp lpv_cr_bd_fail;
+      lpv_cr_bd_stale:
+        mov rax, 0x090A;                 // LPV_CRYPTO_ERR_STALE
+        jmp lpv_cr_bd_fail;
+      lpv_cr_bd_zero_key:
+        mov rax, 0x0905;                 // LPV_CRYPTO_ERR_BAD_KEY_LEN
+        jmp lpv_cr_bd_fail;
+      lpv_cr_bd_null:
+        mov rax, 0x090B;                 // LPV_CRYPTO_ERR_NULL_PTR
+      lpv_cr_bd_fail:
+        mov rdx, rax;                    // rep_stosq leaves rdx alone
+        mov rdi, r12;
+        xor rax, rax;
+        mov rcx, 512;
+        cld;
+        rep_stosq;
+        mov rax, rdx;
+        jmp lpv_cr_bd_out;
+      lpv_cr_bd_null_block:
+        mov rax, 0x090B;
+      lpv_cr_bd_out:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // PDXB-BLK-v1 with the key in the mount's KIND_DEK row (contract §2.3).
+  // ==========================================================================
+
+  // pdxb_crypto_init() -> (): stamp LPV_DEK_ROW_UNSET and clear the test gate. Idempotent.
   pub let pdxb_crypto_init : () -> () !{mem} @{} =
     fn () -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "PFS-14 (paideia-os #2732): mount-time init.  Four qword stores to the four PFS-14 .bss slots: _lpv_dek_row_id <- LPV_DEK_ROW_UNSET (via movabs 0xFFFF..FF), the other three <- 0.  Labels prefixed lpv_cr_init_.",
+      justification: "Five qword stores to module .bss.",
       block: {
         lea r10, [rip + _lpv_dek_row_id];
         mov rax, 0xFFFFFFFFFFFFFFFF;
         mov [r10 + 0], rax;
-
-        lea r10, [rip + _lpv_volume_prefix];
         xor rax, rax;
-        mov [r10 + 0], rax;
-
         lea r10, [rip + _lpv_crypto_syscall_mock_enable];
-        xor rax, rax;
         mov [r10 + 0], rax;
-
         lea r10, [rip + _lpv_crypto_syscall_mock_rax];
-        xor rax, rax;
         mov [r10 + 0], rax;
-
+        lea r10, [rip + _lpv_crypto_syscall_mock_mode];
+        mov [r10 + 0], rax;
+        lea r10, [rip + _lpv_crypto_syscall_mock_gen];
+        mov [r10 + 0], rax;
         ret
       }
     }
 
-  // ==========================================================================
-  // pdxb_crypto_set_dek_row_id(row_id) -> ()
-  // pdxb_crypto_set_volume_prefix(prefix_u32) -> ()
-  //
-  // Mount-time setters.  mount.pdxfs's post-sys_dek_seal hook calls
-  // both of these with the row_id returned by the seal syscall and the
-  // first four bytes of the superblock's kdf_salt.  Caller discipline:
-  // call both BEFORE issuing the first pdxb_block_encrypt / _decrypt;
-  // call neither after umount (the library has no umount hook; the
-  // row_id becomes a dangling index once the kernel's KIND_DEK row is
-  // scrubbed, but the caller stops issuing block I/O at that boundary).
-  // ==========================================================================
-
+  // The mount installs the row sys_dek_seal returned; the kernel re-validates it on every call.
   pub let pdxb_crypto_set_dek_row_id : (u64) -> () !{mem} @{} =
     fn (row_id: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "PFS-14 (paideia-os #2732): write caller's row_id to the mount-lifetime _lpv_dek_row_id .bss slot.  One qword store, no bounds check (the kernel-side gate SDA_INVALID_ROW catches a bogus row_id on the next pdxb_block_encrypt call anyway; adding a cap-local gate here would duplicate the kernel's authority without adding safety).  Labels prefixed lpv_cr_sdri_.",
+      justification: "One qword store; sys_dek_apply answers SDA_INVALID_ROW for a bad row, so a local bound check would duplicate the kernel's.",
       block: {
         lea r10, [rip + _lpv_dek_row_id];
         mov [r10 + 0], rdi;
@@ -482,22 +631,10 @@ module PdxbCrypto = structure {
       }
     }
 
-  pub let pdxb_crypto_set_volume_prefix : (u64) -> () !{mem} @{} =
-    fn (prefix_u32: u64) -> unsafe {
-      effects: {mem}, capabilities: {},
-      justification: "PFS-14 (paideia-os #2732): write caller's volume_prefix (low 32 bits) to the mount-lifetime _lpv_volume_prefix .bss slot.  The syscall marshaller passes the full u64 to the kernel (which masks to low 32 bits in nonce assembly); this setter does not mask, letting the caller's full u64 pass through unmodified.  Labels prefixed lpv_cr_svp_.",
-      block: {
-        lea r10, [rip + _lpv_volume_prefix];
-        mov [r10 + 0], rdi;
-        ret
-      }
-    }
-
-  // Getters (symmetric; mainly for tests + future diagnostic surfaces).
   pub let pdxb_crypto_get_dek_row_id : () -> u64 !{mem} @{} =
     fn () -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "PFS-14 (paideia-os #2732): read current mount's cached dek_row_id (or LPV_DEK_ROW_UNSET = 0xFFFF..FF if the setter has never run).",
+      justification: "One qword load.",
       block: {
         lea r10, [rip + _lpv_dek_row_id];
         mov rax, [r10 + 0];
@@ -505,182 +642,119 @@ module PdxbCrypto = structure {
       }
     }
 
-  pub let pdxb_crypto_get_volume_prefix : () -> u64 !{mem} @{} =
-    fn () -> unsafe {
-      effects: {mem}, capabilities: {},
-      justification: "PFS-14 (paideia-os #2732): read current mount's cached volume_prefix (low 32 bits significant; high 32 bits caller-defined, typically zero).",
+  // _lpv_dek_apply(row_id, frame_ptr, lba, mode, gen) -> u64: one sys_dek_apply (or the test
+  // gate), answered in the LPV_CRYPTO_* band.
+  pub let _lpv_dek_apply : (u64, u64, u64, u64, u64) -> u64 !{mem, sysreg} @{} =
+    fn (row_id: u64) (frame_ptr: u64) (lba: u64) (mode: u64) (gen: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {},
+      justification: "Leaf. Syscall registers as the kernel's dispatch_dek_apply reads them: rdi row, rsi frame, rdx lba, r10 mode, r9 gen. A pre-v2 kernel answers modes 2/3 with SDA_INVALID_MODE, which maps to SYSCALL: fail closed.",
       block: {
-        lea r10, [rip + _lpv_volume_prefix];
-        mov rax, [r10 + 0];
-        ret
+        mov r11, [rip + _lpv_crypto_syscall_mock_enable];
+        cmp r11, 0;
+        jne lpv_cr_da_mock;
+        mov r10, rcx;
+        mov r9, r8;
+        mov rax, 137;                    // LPV_SYSNO_DEK_APPLY
+        syscall;
+        jmp lpv_cr_da_map;
+
+      lpv_cr_da_mock:
+        lea r11, [rip + _lpv_crypto_syscall_mock_mode];
+        mov [r11 + 0], rcx;
+        lea r11, [rip + _lpv_crypto_syscall_mock_gen];
+        mov [r11 + 0], r8;
+        mov rax, [rip + _lpv_crypto_syscall_mock_rax];
+
+      lpv_cr_da_map:
+        cmp rax, 0;
+        je lpv_cr_da_ok;
+        cmp rax, 1;                      // SDA_INVALID_ROW
+        je lpv_cr_da_no_dek;
+        cmp rax, 3;                      // SDA_INVALID_LBA
+        je lpv_cr_da_lba;
+        cmp rax, 4;                      // SDA_AEAD_FAIL
+        je lpv_cr_da_aead;
+        cmp rax, 6;                      // SDA_INVALID_GEN
+        je lpv_cr_da_gen;
+        mov rax, 0x0906;                 // INVALID_PAGE, INVALID_MODE, anything else
+        ret;
+      lpv_cr_da_ok:
+        xor rax, rax;
+        ret;
+      lpv_cr_da_no_dek:
+        mov rax, 0x0907;
+        ret;
+      lpv_cr_da_lba:
+        mov rax, 0x0908;
+        ret;
+      lpv_cr_da_aead:
+        mov rax, 0x0903;
+        ret;
+      lpv_cr_da_gen:
+        mov rax, 0x0909;
+        ret;
       }
     }
 
-  // ==========================================================================
-  // pdxb_block_encrypt(buf_ptr, lba) -> u64
-  // pdxb_block_decrypt(buf_ptr, lba) -> u64
-  //
-  // PFS-14 (paideia-os #2732) real bodies.  Replaces the v1.1.0 fail-
-  // closed stubs that returned LPV_CRYPTO_ERR_NOT_IMPL.
-  //
-  // Signature change from v1.1.0's four-arg (dek_ptr, block_ptr,
-  // nonce_ptr, out_tag_ptr) to the two-arg (buf_ptr, lba) shape:
-  //   - dek_ptr is replaced by the cached _lpv_dek_row_id (set at
-  //     mount by mount.pdxfs's post-sys_dek_seal hook).  The DEK bytes
-  //     themselves never cross the user/kernel boundary again (closes
-  //     GAP #P2 in mount.pdxfs's passphrase_wire.pdx).
-  //   - nonce_ptr is replaced by the deterministic nonce the kernel
-  //     derives from lba + the cached _lpv_volume_prefix per PFS-05
-  //     §4.1 (volume_prefix[4] || LE_u64(lba)).  No caller-side nonce
-  //     book-keeping remains.
-  //   - out_tag_ptr is replaced by inlining the tag at buf_ptr+4096;
-  //     the caller passes a 4112-byte buffer rather than 4096 + a
-  //     separate 16-byte tag cursor.  PFS-14b (`pdxb_block_meta.pdx`
-  //     follow-up) will own the on-disk pairing of these 4112-byte
-  //     frames with their persistent metadata block.
-  //
-  // Buffer layout at buf_ptr (both encrypt and decrypt):
-  //   [+0..+4096)   data (plaintext in / ciphertext out for encrypt;
-  //                       ciphertext in / plaintext out for decrypt)
-  //   [+4096..+4112) tag (16 bytes; written by encrypt, read by decrypt)
-  //
-  // Preconditions:
-  //   - pdxb_crypto_set_dek_row_id(row_id) called at mount (else returns
-  //     LPV_CRYPTO_ERR_NO_DEK).
-  //   - pdxb_crypto_set_volume_prefix(prefix) called at mount.
-  //   - buf_ptr is 4KiB-aligned and the full 4112-byte range is a user
-  //     VA the caller legitimately owns (the kernel's user_ptr_ok +
-  //     user_read_bytes_via_walk + user_write_bytes_via_walk gates
-  //     catch violations; a failed gate maps to LPV_CRYPTO_ERR_SYSCALL).
-  //
-  // Return taxonomy (translated from the kernel's SDA_* band):
-  //   LPV_CRYPTO_OK                 (0)      SDA_OK
-  //   LPV_CRYPTO_ERR_NO_DEK         (0x0907) local .bss not initialised
-  //                                          (never issues the syscall)
-  //   LPV_CRYPTO_ERR_SYSCALL        (0x0906) SDA_INVALID_PAGE | SDA_INVALID_MODE
-  //                                          (the mode funnel is unreachable
-  //                                          here but we fold it defensively)
-  //   LPV_CRYPTO_ERR_LBA_EXHAUSTED  (0x0908) SDA_INVALID_LBA
-  //   LPV_CRYPTO_ERR_AEAD_FAIL      (0x0903) SDA_AEAD_FAIL (encrypt or
-  //                                          decrypt; the tag-mismatch
-  //                                          variant also folds here --
-  //                                          caller distinguishes by
-  //                                          operation, not by code)
-  //   LPV_CRYPTO_ERR_NO_DEK         (0x0907) SDA_INVALID_ROW
-  //                                          (dek_row_id is stale -- the
-  //                                          kernel's KIND_DEK row was
-  //                                          scrubbed between mount and
-  //                                          now; mount.pdxfs discipline
-  //                                          treats this as a fatal mount-
-  //                                          lifetime error)
-  //
-  // paideia-as encoder discipline (encoder notes verbatim):
-  //   - All SDA_* and LPV_CRYPTO_* constants are small imm32 and compare
-  //     directly without r10/r11 staging.
-  //   - 4 callee-save pushes (rbx = buf_ptr, r12 = lba, r13 = row_id,
-  //     r14 = volume_prefix) = 32 B from entry rsp%16==8 -> %16==8 at
-  //     the syscall / mock-gate branch; one `sub rsp, 8` pads to
-  //     %16==0 before the two nested getter calls.  Actually since no
-  //     nested SysV call occurs under the real-syscall arm (only the
-  //     raw SYSCALL instruction, which preserves alignment per #743),
-  //     the pad is applied only around the getter calls at prologue.
-  //   - No `add reg, [mem]`; no `test`; no `imul`; no `mov_bzx`/`mov_wzx`.
-  //   - Labels prefixed `lpv_cr_be_` (encrypt), `lpv_cr_bd_` (decrypt),
-  //     `lpv_cr_sda_` (shared SDA-to-LPV translator).
-  // ==========================================================================
-
-  pub let pdxb_block_encrypt : (u64, u64) -> u64 !{crypto, mem, sysreg} @{paideia.crypto} =
-    fn (buf_ptr: u64) (lba: u64) -> unsafe {
+  // pdxb_block_encrypt_sealed(frame_ptr, lba, gen, rec_ptr) -> u64
+  //   pdxb_block_encrypt with the key in the KIND_DEK row: frame_ptr is 4 KiB aligned,
+  //   block[4096] || tag[16]; the kernel seals in place and the record is packed here.
+  pub let pdxb_block_encrypt_sealed : (u64, u64, u64, u64) -> u64 !{crypto, mem, sysreg} @{paideia.crypto} =
+    fn (frame_ptr: u64) (lba: u64) (gen: u64) (rec_ptr: u64) -> unsafe {
       effects: {crypto, mem, sysreg}, capabilities: {paideia.crypto},
-      justification: "PFS-14 (paideia-os #2732): pdxb_block_encrypt real body.  Reads cached _lpv_dek_row_id + _lpv_volume_prefix from .bss (set by mount.pdxfs at mount time via the sibling setters); if _lpv_dek_row_id == LPV_DEK_ROW_UNSET (0xFFFF..FF) returns LPV_CRYPTO_ERR_NO_DEK (0x0907) WITHOUT issuing the syscall -- the mount-lifetime assertion.  Marshals syscall(137, row_id, buf_ptr, lba, mode=0, volume_prefix_u64).  Mock gate: cmp [rip+_lpv_crypto_syscall_mock_enable],0 je real_syscall; else mov rax,[rip+_lpv_crypto_syscall_mock_rax] and jump to the SDA-to-LPV translator.  Register plan: 4 callee-save pushes (rbx=buf_ptr, r12=lba, r13=row_id, r14=volume_prefix) = 32 B from entry rsp%16==8 -> %16==8 at the pre-syscall branch; raw SYSCALL preserves callee-save registers (and under #743 info-leak hardening zeros only caller-save) so rbx/r12/r13/r14 survive.  SDA translation (shared pattern with pdxb_block_decrypt): cmp rax,0 je LPV_CRYPTO_OK; cmp rax,1 je NO_DEK; cmp rax,2 je SYSCALL; cmp rax,3 je LBA_EXHAUSTED; cmp rax,4 je AEAD_FAIL; cmp rax,5 je SYSCALL; default route also SYSCALL (defensive).  Labels prefixed lpv_cr_be_.",
+      justification: "Gates and nonce here, seal in sys_dek_apply mode 2, then pack the local nonce with the frame's tag. rbx/r12-r15 keep the arguments and the row across calls; five pushes align rsp.",
       block: {
         push rbx;
         push r12;
         push r13;
         push r14;
+        push r15;
+        mov rbx, rdi;
+        mov r12, rsi;
+        mov r13, rdx;
+        mov r14, rcx;
 
-        mov rbx, rdi;                    // buf_ptr
-        mov r12, rsi;                    // lba
-
-        // ---- Preflight: NO_DEK check ----
+        cmp rbx, 0;
+        je lpv_cr_bes_null;
+        cmp r14, 0;
+        je lpv_cr_bes_null;
         lea r10, [rip + _lpv_dek_row_id];
-        mov r13, [r10 + 0];
+        mov r15, [r10 + 0];
         mov r11, 0xFFFFFFFFFFFFFFFF;     // LPV_DEK_ROW_UNSET
-        cmp r13, r11;
-        je  lpv_cr_be_no_dek;
+        cmp r15, r11;
+        je lpv_cr_bes_no_dek;
 
-        // ---- Load volume_prefix ----
-        lea r10, [rip + _lpv_volume_prefix];
-        mov r14, [r10 + 0];
-
-        // ---- Mock gate ----
-        mov r10, [rip + _lpv_crypto_syscall_mock_enable];
-        cmp r10, 0;
-        jne lpv_cr_be_use_mock;
-
-        // ---- Real syscall ----
-        //   User-side Linux-ish SYSCALL ABI as observed by entry.pdx's
-        //   left-rotate shuffle (L98-101) and dispatch_dek_apply:
-        //     rax = sysno
-        //     rdi = a0 = row_id
-        //     rsi = a1 = buf_ptr
-        //     rdx = a2 = lba
-        //     r10 = a3 = mode  (Linux SYSCALL convention: r10 replaces
-        //                       rcx because SYSCALL writes return RIP to
-        //                       rcx; entry.pdx shuffles user r10 -> SysV
-        //                       r8 at the kernel seam)
-        //     r9  = a4 = volume_prefix_u64 (preserved through the entry
-        //                       shuffle verbatim; the dispatch_dek_apply
-        //                       arm reads it in r9 and moves to r8 for
-        //                       the body's 5th arg)
-        mov rax, 137;                    // LPV_SYSNO_DEK_APPLY
-        mov rdi, r13;                    // row_id
-        mov rsi, rbx;                    // buf_ptr
-        mov rdx, r12;                    // lba
-        mov r10, 0;                      // LPV_DEK_APPLY_ENCRYPT
-        mov r9,  r14;                    // volume_prefix_u64
-        syscall;
-        jmp lpv_cr_be_translate;
-
-      lpv_cr_be_use_mock:
-        mov rax, [rip + _lpv_crypto_syscall_mock_rax];
-        // fall through to translator.
-
-      lpv_cr_be_translate:
-        // SDA_* -> LPV_CRYPTO_* translation.
+        mov rdi, r12;
+        mov rsi, r13;
+        lea rdx, [rip + _lpv_blk_nonce];
+        call pdxb_block_nonce;
         cmp rax, 0;
-        je  lpv_cr_be_ok;
-        cmp rax, 1;
-        je  lpv_cr_be_no_dek;
-        cmp rax, 2;
-        je  lpv_cr_be_syscall;
-        cmp rax, 3;
-        je  lpv_cr_be_lba_exh;
-        cmp rax, 4;
-        je  lpv_cr_be_aead;
-        // 5 (SDA_INVALID_MODE) or any other value -> SYSCALL (defensive).
-        jmp lpv_cr_be_syscall;
+        jne lpv_cr_bes_out;
 
-      lpv_cr_be_ok:
-        xor rax, rax;
-        jmp lpv_cr_be_done;
+        mov rdi, r15;
+        mov rsi, rbx;
+        mov rdx, r12;
+        mov rcx, 2;                      // LPV_DEK_APPLY_ENCRYPT
+        mov r8, r13;
+        call _lpv_dek_apply;
+        cmp rax, 0;
+        jne lpv_cr_bes_out;
 
-      lpv_cr_be_no_dek:
+        lea rdi, [rip + _lpv_blk_nonce];
+        mov rsi, rbx;
+        add rsi, 4096;                   // tag
+        xor rdx, rdx;
+        mov rcx, r14;
+        call pdxb_block_meta_record_pack;
+        jmp lpv_cr_bes_out;
+
+      lpv_cr_bes_no_dek:
         mov rax, 0x0907;                 // LPV_CRYPTO_ERR_NO_DEK
-        jmp lpv_cr_be_done;
-
-      lpv_cr_be_syscall:
-        mov rax, 0x0906;                 // LPV_CRYPTO_ERR_SYSCALL
-        jmp lpv_cr_be_done;
-
-      lpv_cr_be_lba_exh:
-        mov rax, 0x0908;                 // LPV_CRYPTO_ERR_LBA_EXHAUSTED
-        jmp lpv_cr_be_done;
-
-      lpv_cr_be_aead:
-        mov rax, 0x0903;                 // LPV_CRYPTO_ERR_AEAD_FAIL
-
-      lpv_cr_be_done:
+        jmp lpv_cr_bes_out;
+      lpv_cr_bes_null:
+        mov rax, 0x090B;                 // LPV_CRYPTO_ERR_NULL_PTR
+      lpv_cr_bes_out:
+        pop r15;
         pop r14;
         pop r13;
         pop r12;
@@ -689,77 +763,98 @@ module PdxbCrypto = structure {
       }
     }
 
-  pub let pdxb_block_decrypt : (u64, u64) -> u64 !{crypto, mem, sysreg} @{paideia.crypto} =
-    fn (buf_ptr: u64) (lba: u64) -> unsafe {
+  // pdxb_block_decrypt_sealed(frame_ptr, lba, gen, rec_ptr) -> u64
+  //   Record checks as pdxb_block_decrypt, then the record's tag goes to frame+4096 and the kernel
+  //   opens in place. A kernel-side tag mismatch reports AEAD_FAIL. Failures zero frame[0, 4096).
+  pub let pdxb_block_decrypt_sealed : (u64, u64, u64, u64) -> u64 !{crypto, mem, sysreg} @{paideia.crypto} =
+    fn (frame_ptr: u64) (lba: u64) (gen: u64) (rec_ptr: u64) -> unsafe {
       effects: {crypto, mem, sysreg}, capabilities: {paideia.crypto},
-      justification: "PFS-14 (paideia-os #2732): pdxb_block_decrypt real body, mirror of pdxb_block_encrypt with mode=1 (decrypt).  Same preflight (NO_DEK), same mock gate, same SDA-to-LPV translation.  The caller's 4112-byte buffer has ciphertext[4096] + tag[16] on entry; the kernel's user_read_bytes_via_walk reads all 4112 bytes, the AEAD open verifies the tag, and on OK user_write_bytes_via_walk writes 4096 plaintext bytes back (the tag slot at buf+4096 is left untouched -- it was input).  Register plan + label-prefix discipline identical to pdxb_block_encrypt but with lpv_cr_bd_ prefix.  4 callee-save pushes (rbx/r12/r13/r14) match the encrypt side.",
+      justification: "A FREE or stale record is refused before the syscall, so a replayed record costs no kernel round trip. rbx/r12-r15 keep the arguments and the row across calls; five pushes align rsp.",
       block: {
         push rbx;
         push r12;
         push r13;
         push r14;
+        push r15;
+        mov rbx, rdi;
+        mov r12, rsi;
+        mov r13, rdx;
+        mov r14, rcx;
 
-        mov rbx, rdi;                    // buf_ptr
-        mov r12, rsi;                    // lba
-
+        cmp rbx, 0;
+        je lpv_cr_bds_null_frame;
+        cmp r14, 0;
+        je lpv_cr_bds_null;
         lea r10, [rip + _lpv_dek_row_id];
-        mov r13, [r10 + 0];
-        mov r11, 0xFFFFFFFFFFFFFFFF;
-        cmp r13, r11;
-        je  lpv_cr_bd_no_dek;
+        mov r15, [r10 + 0];
+        mov r11, 0xFFFFFFFFFFFFFFFF;     // LPV_DEK_ROW_UNSET
+        cmp r15, r11;
+        je lpv_cr_bds_no_dek;
 
-        lea r10, [rip + _lpv_volume_prefix];
-        mov r14, [r10 + 0];
-
-        mov r10, [rip + _lpv_crypto_syscall_mock_enable];
-        cmp r10, 0;
-        jne lpv_cr_bd_use_mock;
-
-        mov rax, 137;                    // LPV_SYSNO_DEK_APPLY
-        mov rdi, r13;                    // row_id
-        mov rsi, rbx;                    // buf_ptr
-        mov rdx, r12;                    // lba
-        mov r10, 1;                      // LPV_DEK_APPLY_DECRYPT (r10 = a3)
-        mov r9,  r14;                    // volume_prefix_u64 (r9 = a4)
-        syscall;
-        jmp lpv_cr_bd_translate;
-
-      lpv_cr_bd_use_mock:
-        mov rax, [rip + _lpv_crypto_syscall_mock_rax];
-
-      lpv_cr_bd_translate:
+        mov rdi, r12;
+        mov rsi, r13;
+        lea rdx, [rip + _lpv_blk_nonce];
+        call pdxb_block_nonce;
         cmp rax, 0;
-        je  lpv_cr_bd_ok;
-        cmp rax, 1;
-        je  lpv_cr_bd_no_dek;
-        cmp rax, 2;
-        je  lpv_cr_bd_syscall;
-        cmp rax, 3;
-        je  lpv_cr_bd_lba_exh;
-        cmp rax, 4;
-        je  lpv_cr_bd_aead;
-        jmp lpv_cr_bd_syscall;
+        jne lpv_cr_bds_fail;
 
-      lpv_cr_bd_ok:
+        mov rdi, r14;
+        lea rsi, [rip + _lpv_blk_rec_nonce];
+        mov rdx, rbx;
+        add rdx, 4096;                   // the record's tag goes into the frame
+        lea rcx, [rip + _lpv_blk_rec_flags];
+        call pdxb_block_meta_record_unpack;
+
+        mov rdi, r14;
+        call pdxb_block_meta_record_is_free;
+        cmp rax, 0;
+        jne lpv_cr_bds_tag;
+
+        lea r10, [rip + _lpv_blk_nonce];
+        lea r11, [rip + _lpv_blk_rec_nonce];
+        mov rax, [r10 + 0];
+        mov rcx, [r11 + 0];
+        cmp rax, rcx;
+        jne lpv_cr_bds_stale;
+        mov rax, [r10 + 4];
+        mov rcx, [r11 + 4];
+        cmp rax, rcx;
+        jne lpv_cr_bds_stale;
+
+        mov rdi, r15;
+        mov rsi, rbx;
+        mov rdx, r12;
+        mov rcx, 3;                      // LPV_DEK_APPLY_DECRYPT
+        mov r8, r13;
+        call _lpv_dek_apply;
+        cmp rax, 0;
+        je lpv_cr_bds_out;
+        jmp lpv_cr_bds_fail;
+
+      lpv_cr_bds_tag:
+        mov rax, 0x0904;                 // LPV_CRYPTO_ERR_TAG_MISMATCH
+        jmp lpv_cr_bds_fail;
+      lpv_cr_bds_stale:
+        mov rax, 0x090A;                 // LPV_CRYPTO_ERR_STALE
+        jmp lpv_cr_bds_fail;
+      lpv_cr_bds_no_dek:
+        mov rax, 0x0907;                 // LPV_CRYPTO_ERR_NO_DEK
+        jmp lpv_cr_bds_fail;
+      lpv_cr_bds_null:
+        mov rax, 0x090B;                 // LPV_CRYPTO_ERR_NULL_PTR
+      lpv_cr_bds_fail:
+        mov rdx, rax;
+        mov rdi, rbx;
         xor rax, rax;
-        jmp lpv_cr_bd_done;
-
-      lpv_cr_bd_no_dek:
-        mov rax, 0x0907;
-        jmp lpv_cr_bd_done;
-
-      lpv_cr_bd_syscall:
-        mov rax, 0x0906;
-        jmp lpv_cr_bd_done;
-
-      lpv_cr_bd_lba_exh:
-        mov rax, 0x0908;
-        jmp lpv_cr_bd_done;
-
-      lpv_cr_bd_aead:
-        mov rax, 0x0903;
-
-      lpv_cr_bd_done:
+        mov rcx, 512;
+        cld;
+        rep_stosq;
+        mov rax, rdx;
+        jmp lpv_cr_bds_out;
+      lpv_cr_bds_null_frame:
+        mov rax, 0x090B;
+      lpv_cr_bds_out:
+        pop r15;
         pop r14;
         pop r13;
         pop r12;

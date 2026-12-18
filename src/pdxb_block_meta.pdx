@@ -51,7 +51,7 @@ module PdxbBlockMeta = structure {
   // "Two distinct return conventions" block.
   pub let PDXB_BMETA_LBA_INVALID : u64 = 0xFFFFFFFFFFFFFFFF
 
-  // The §4.2 nonce birthday-bound ceiling, mirrored here so the
+  // The §4.2 48-bit LBA field ceiling, mirrored here so the
   // address formulae refuse exactly the LBAs pdxb_block_encrypt
   // refuses (it answers LPV_CRYPTO_ERR_LBA_EXHAUSTED = 0x0908).
   // Staged in code as `mov rN, 1; shl rN, 48` — it does not fit imm32.

@@ -1,280 +1,1309 @@
-// tests/test_pdxb_block_crypto.pdx -- libpdx-volume PFS-14 (paideia-os#2732)
-// TestPdxbBlockCrypto: correctness matrix for the real bodies landed at
-// `PdxbCrypto::pdxb_block_encrypt` + `pdxb_block_decrypt` in
-// src/pdxb_crypto.pdx.
-//
-// ================================================================
-// Why a syscall-mocking harness
-// ================================================================
-//
-// pdxb_block_encrypt / _decrypt's production path issues a raw
-// `syscall` instruction against sysno 137 (sys_dek_apply, paideia-os
-// #2732 kernel-side).  A unit-test driver running under tests/ cannot
-// execute that syscall -- no kernel is live.  To exercise the library-
-// side marshaling, mode-arg wiring, NO_DEK preflight, and SDA-to-LPV
-// return translator WITHOUT a running kernel, the production bodies
-// carry a test-harness gate in their own .bss (see src/pdxb_crypto.pdx's
-// _lpv_crypto_syscall_mock_enable / _rax decls):
-//
-//   when _lpv_crypto_syscall_mock_enable == 0 (default):
-//     bodies issue the real SYSCALL and read kernel rax.
-//
-//   when _lpv_crypto_syscall_mock_enable == 1 (this driver):
-//     bodies read _lpv_crypto_syscall_mock_rax as if it were the
-//     kernel's return, skipping the SYSCALL entirely.
-//
-// This driver flips the gate on, varies mock_rax across cases, and
-// confirms the library maps each SDA_* return to the correct
-// LPV_CRYPTO_* code.
-//
-// Note on scope: a full round-trip test (encrypt then decrypt yields
-// the original plaintext) requires a live kernel + a KIND_DEK row;
-// such a test belongs in a QEMU smoke scenario, NOT a syscall-mocked
-// unit test.  This driver's coverage is the LIBRARY-SIDE translation
-// + preflight + mode-wiring surface, which is where PFS-14 adds the
-// most new logic.
-//
-// ================================================================
-// Six cases
-// ================================================================
-//
-//   Case 1 -- NO_DEK preflight.  Fixture: _lpv_dek_row_id =
-//             LPV_DEK_ROW_UNSET (0xFFFF...FF) (default .bss state
-//             after module load; we SET it to the sentinel explicitly
-//             to guard against sibling-test state), mock disabled.
-//             Call pdxb_block_encrypt(buf=0xDEAD, lba=0).  Expected:
-//             rax = LPV_CRYPTO_ERR_NO_DEK (0x0907) WITHOUT the mock
-//             being consulted (library's preflight short-circuits).
-//
-//   Case 2 -- Happy encrypt.  Fixture: _lpv_dek_row_id = 3,
-//             _lpv_volume_prefix = 0xC0FFEE, mock enabled, mock_rax =
-//             0 (SDA_OK).  Call pdxb_block_encrypt(buf=0x1000, lba=4).
-//             Expected: rax = LPV_CRYPTO_OK (0).
-//
-//   Case 3 -- Happy decrypt.  Same fixture as case 2, mock_rax = 0.
-//             Call pdxb_block_decrypt(buf=0x1000, lba=4).  Expected:
-//             rax = LPV_CRYPTO_OK (0).
-//
-//   Case 4 -- AEAD fail (decrypt tag mismatch).  Fixture: mock_rax = 4
-//             (SDA_AEAD_FAIL).  Call pdxb_block_decrypt(buf=0x1000,
-//             lba=4).  Expected: rax = LPV_CRYPTO_ERR_AEAD_FAIL
-//             (0x0903).
-//
-//   Case 5 -- LBA exhausted.  Fixture: mock_rax = 3 (SDA_INVALID_LBA).
-//             Call pdxb_block_encrypt(buf=0x1000, lba=0x1_0000_0000_0000).
-//             Expected: rax = LPV_CRYPTO_ERR_LBA_EXHAUSTED (0x0908).
-//
-//   Case 6 -- Kernel-rejected row.  Fixture: mock_rax = 1
-//             (SDA_INVALID_ROW).  Call pdxb_block_encrypt(buf=0x1000,
-//             lba=4).  Expected: rax = LPV_CRYPTO_ERR_NO_DEK (0x0907)
-//             (SDA_INVALID_ROW maps to NO_DEK -- the library treats a
-//             post-sync stale row as equivalent to a never-set row).
-//
-// ================================================================
-// Return-code convention
-// ================================================================
-//
-// Same discipline as test_vol_kind_mint.pdx (no console in this
-// library; test driver returns a u64 case ordinal).
-//
-//   0     -- all six cases passed.
-//   1..6  -- the 1-based ordinal of the first case that failed.
-//
-// ================================================================
-// paideia-as encoder notes
-// ================================================================
-//
-//   - No `@no_frame`.
-//   - Cross-module `call pdxb_block_encrypt;` / `pdxb_block_decrypt;` /
-//     `pdxb_crypto_set_dek_row_id;` / `pdxb_crypto_set_volume_prefix;`
-//     all use the bare unqualified symbol (repo convention).
-//   - Mock-gate variables accessed via `lea rip` + indirect store/load.
-//   - All LPV_CRYPTO_* immediates (0x0903, 0x0906, 0x0907, 0x0908) fit
-//     imm32 sign-extend cleanly; the 2^48 LBA constant is staged via
-//     mov r10, 1; shl r10, 48 (encoder pitfall discipline).
-//   - LPV_DEK_ROW_UNSET (0xFFFFFFFFFFFFFFFF) is staged via `mov r11,
-//     0xFFFF...FF` (movabs); do NOT fit as imm32.
-//   - No `test`; every zero/equality is `cmp reg,0` or `cmp reg,reg`.
-//   - No `add reg,[mem]`; no byte loads; no imul.
-//   - Labels prefixed `tpbc_` (TestPdxbBlockCrypto).
+// tests/test_pdxb_block_crypto.pdx: PDXB-BLK-v1 (paideia-os design/pdxfs/block-crypto-contract.md).
+// KATs pin the intrinsics the satellite runtime links (RFC 8439 §2.8.2, RFC 5869 A.1); the rest
+// pins the construction: nonce layout, round trip, tamper and replay refusals, the sealed-key
+// path through a mocked sys_dek_apply, and a write/read cycle over a simulated volume (#2734).
+// Each test returns 0, or the number of the first failing case (r12 carries it to the fail label).
 
 module TestPdxbBlockCrypto = structure {
 
-  // --- Status-code echoes (duplicated per no-cross-module-import). ---
-  pub let TPBC_LPV_CRYPTO_OK         : u64 = 0
-  pub let TPBC_LPV_CRYPTO_AEAD_FAIL  : u64 = 0x0903
-  pub let TPBC_LPV_CRYPTO_SYSCALL    : u64 = 0x0906
-  pub let TPBC_LPV_CRYPTO_NO_DEK     : u64 = 0x0907
-  pub let TPBC_LPV_CRYPTO_LBA_EXH    : u64 = 0x0908
+  pub let tpbc_kat_key : [u8; 32] = [0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F]
+  pub let tpbc_kat_nonce : [u8; 12] = [0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+  pub let tpbc_kat_aad : [u8; 12] = [0x50, 0x51, 0x52, 0x53, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7]
+  pub let tpbc_kat_sealed : [u8; 130] = [0xD3, 0x1A, 0x8D, 0x34, 0x64, 0x8E, 0x60, 0xDB, 0x7B, 0x86, 0xAF, 0xBC, 0x53, 0xEF, 0x7E, 0xC2, 0xA4, 0xAD, 0xED, 0x51, 0x29, 0x6E, 0x08, 0xFE, 0xA9, 0xE2, 0xB5, 0xA7, 0x36, 0xEE, 0x62, 0xD6, 0x3D, 0xBE, 0xA4, 0x5E, 0x8C, 0xA9, 0x67, 0x12, 0x82, 0xFA, 0xFB, 0x69, 0xDA, 0x92, 0x72, 0x8B, 0x1A, 0x71, 0xDE, 0x0A, 0x9E, 0x06, 0x0B, 0x29, 0x05, 0xD6, 0xA5, 0xB6, 0x7E, 0xCD, 0x3B, 0x36, 0x92, 0xDD, 0xBD, 0x7F, 0x2D, 0x77, 0x8B, 0x8C, 0x98, 0x03, 0xAE, 0xE3, 0x28, 0x09, 0x1B, 0x58, 0xFA, 0xB3, 0x24, 0xE4, 0xFA, 0xD6, 0x75, 0x94, 0x55, 0x85, 0x80, 0x8B, 0x48, 0x31, 0xD7, 0xBC, 0x3F, 0xF4, 0xDE, 0xF0, 0x8E, 0x4B, 0x7A, 0x9D, 0xE5, 0x76, 0xD2, 0x65, 0x86, 0xCE, 0xC6, 0x4B, 0x61, 0x16, 0x1A, 0xE1, 0x0B, 0x59, 0x4F, 0x09, 0xE2, 0x6A, 0x7E, 0x90, 0x2E, 0xCB, 0xD0, 0x60, 0x06, 0x91]
+  pub let tpbc_hkdf_ikm : [u8; 22] = [0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B]
+  pub let tpbc_hkdf_salt : [u8; 13] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C]
+  pub let tpbc_hkdf_info : [u8; 10] = [0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9]
+  pub let tpbc_hkdf_okm : [u8; 42] = [0x3C, 0xB2, 0x5F, 0x25, 0xFA, 0xAC, 0xD5, 0x7A, 0x90, 0x43, 0x4F, 0x64, 0xD0, 0x36, 0x2F, 0x2A, 0x2D, 0x2D, 0x0A, 0x90, 0xCF, 0x1A, 0x5A, 0x4C, 0x5D, 0xB0, 0x2D, 0x56, 0xEC, 0xC4, 0xC5, 0xBF, 0x34, 0x00, 0x72, 0x08, 0xD5, 0xB8, 0x87, 0x18, 0x58, 0x65]
+  pub let tpbc_kat_pt : [u8; 115] = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.\0"
+
+  pub let tpbc_dek   : [u8; 32] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20]
+  pub let tpbc_uuid  : [u8; 16] = [0x6B, 0x1D, 0x4E, 0x0F, 0x92, 0x3A, 0x4C, 0x71, 0x8E, 0x55, 0x2D, 0xC3, 0x07, 0xA9, 0xF4, 0x18]
+  pub let tpbc_uuid2 : [u8; 16] = [0x6B, 0x1D, 0x4E, 0x0F, 0x92, 0x3A, 0x4C, 0x71, 0x8E, 0x55, 0x2D, 0xC3, 0x07, 0xA9, 0xF4, 0x19]
+
+  pub let mut tpbc_params  : [u8; 48]    = uninit @align(8)
+  pub let mut tpbc_out     : [u8; 160]   = uninit @align(8)
+  pub let mut tpbc_written : u64         = uninit @align(8)
+  pub let mut tpbc_zero32  : [u8; 32]    = uninit @align(8)
+  pub let mut tpbc_key     : [u8; 32]    = uninit @align(8)
+  pub let mut tpbc_key2    : [u8; 32]    = uninit @align(8)
+  pub let mut tpbc_nonce   : [u8; 16]    = uninit @align(8)
+  pub let mut tpbc_rec1    : [u8; 32]    = uninit @align(8)
+  pub let mut tpbc_rec2    : [u8; 32]    = uninit @align(8)
+  pub let mut tpbc_rec3    : [u8; 32]    = uninit @align(8)
+  pub let mut tpbc_pair    : [u8; 16]    = uninit @align(8)
+  pub let mut tpbc_pt      : [u8; 4096]  = uninit @align(8)
+  pub let mut tpbc_pt2     : [u8; 4096]  = uninit @align(8)
+  pub let mut tpbc_w       : [u8; 4096]  = uninit @align(8)
+  pub let mut tpbc_c1      : [u8; 4096]  = uninit @align(8)
+  pub let mut tpbc_c2      : [u8; 4096]  = uninit @align(8)
+  pub let mut tpbc_frame   : [u8; 4112]  = uninit @align(8)
+  // Simulated volume: superblock, two metadata blocks, three data slots (LBAs 16, 143, 144).
+  pub let mut tpbc_sb      : [u8; 4096]  = uninit @align(8)
+  pub let mut tpbc_meta    : [u8; 8192]  = uninit @align(8)
+  pub let mut tpbc_disk    : [u8; 12288] = uninit @align(8)
 
   // ==========================================================================
-  // test_pdxb_block_crypto_run() -> u64
-  //
-  // Six flat case blocks.
+  // Helpers.
   // ==========================================================================
-  pub let test_pdxb_block_crypto_run : () -> u64 !{mem, sysreg} @{} =
-    fn () -> unsafe {
-      effects: {mem, sysreg}, capabilities: {},
-      justification: "libpdx-volume PFS-14 (paideia-os#2732) TestPdxbBlockCrypto::run entry point.  Six cases over pdxb_block_encrypt / _decrypt's library-side logic (preflight NO_DEK, mock gate, mode arg, SDA-to-LPV translator) with the kernel syscall mocked out.  Case 1 (NO_DEK preflight short-circuit): set _lpv_dek_row_id = LPV_DEK_ROW_UNSET (movabs 0xFFFF...FF), disable mock, call encrypt(0xDEAD, 0), expect 0x0907. Case 2 (happy encrypt): row_id=3, prefix=0xC0FFEE, enable mock, mock_rax=0, call encrypt(0x1000, 4), expect 0. Case 3 (happy decrypt): mock_rax=0, call decrypt(0x1000, 4), expect 0. Case 4 (AEAD fail): mock_rax=4, call decrypt(0x1000, 4), expect 0x0903. Case 5 (LBA exh): mock_rax=3, call encrypt(0x1000, 0x1_0000_0000_0000 -- high-bit u64 staged via movabs), expect 0x0908. Case 6 (invalid row): mock_rax=1, call encrypt(0x1000, 4), expect 0x0907. Cleanup at end: scrub all four .bss variables (_lpv_dek_row_id, _lpv_volume_prefix, _lpv_crypto_syscall_mock_enable, _lpv_crypto_syscall_mock_rax) so sibling tests see a fresh state. Encoder-pitfall discipline matches test_vol_kind_mint one-for-one: no `test`, no `add reg,[mem]`, no byte loads, no imul, no reserved-word labels. 0xFFFF...FF is staged via `mov r11, 0xFFFFFFFFFFFFFFFF` (movabs; libasm emits this verbatim). 2^48 is staged via `mov r10, 1; shl r10, 48`. Effects {mem, sysreg}: mem for the mock + preflight variable writes; sysreg conservatively from the production bodies' own {sysreg} effect (transitively; the mock gate short-circuits before the SYSCALL executes).",
+
+  // tpbc_memcmp(a, b, n) -> 0 when the n bytes are equal, else 1.
+  pub let tpbc_memcmp : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (a: u64) (b: u64) (n: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Leaf byte loop; xor before each mov_b load.",
       block: {
-        // ====================================================================
-        // Case 1: NO_DEK preflight.
-        //   _lpv_dek_row_id = LPV_DEK_ROW_UNSET.
-        //   mock disabled (0) -- if the body ever reaches the mock
-        //     gate on this case it would read mock_rax = sentinel 999
-        //     (SDA translator falls through to SYSCALL -> 0x0906, which
-        //     would make the cmp below fail -- so our zero-prep is a
-        //     passive hazard-detector).
-        // ====================================================================
-
-        // Explicitly stamp UNSET to defuse sibling-test leftover state.
-        lea r11, [rip + _lpv_dek_row_id];
-        mov rax, 0xFFFFFFFFFFFFFFFF;
-        mov [r11 + 0], rax;
-
-        lea r11, [rip + _lpv_crypto_syscall_mock_enable];
+        xor rcx, rcx;
+      tpbc_mc_loop:
+        cmp rcx, rdx;
+        jae tpbc_mc_eq;
         xor rax, rax;
-        mov [r11 + 0], rax;
-        lea r11, [rip + _lpv_crypto_syscall_mock_rax];
-        mov rax, 999;                     // trap value for any regression
-        mov [r11 + 0], rax;
+        mov_b rax, [rdi + rcx];
+        xor r8, r8;
+        mov_b r8, [rsi + rcx];
+        cmp rax, r8;
+        jne tpbc_mc_ne;
+        add rcx, 1;
+        jmp tpbc_mc_loop;
+      tpbc_mc_eq:
+        xor rax, rax;
+        ret;
+      tpbc_mc_ne:
+        mov rax, 1;
+        ret;
+      }
+    }
 
-        mov rdi, 0xDEAD;
+  // tpbc_fill(dst, seed): 512 distinct qwords from seed (Weyl sequence).
+  pub let tpbc_fill : (u64, u64) -> () !{mem} @{} =
+    fn (dst: u64) (seed: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Leaf qword loop.",
+      block: {
+        mov rax, rsi;
+        mov r8, 0x9E3779B97F4A7C15;
+        xor rcx, rcx;
+      tpbc_fl_loop:
+        mov [rdi + rcx * 8], rax;
+        add rax, r8;
+        add rcx, 1;
+        cmp rcx, 512;
+        jb tpbc_fl_loop;
+        ret
+      }
+    }
+
+  // tpbc_copy(dst, src): 4096 bytes.
+  pub let tpbc_copy : (u64, u64) -> () !{mem} @{} =
+    fn (dst: u64) (src: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Leaf rep movsq.",
+      block: {
+        mov rcx, 512;
+        cld;
+        rep_movsq;
+        ret
+      }
+    }
+
+  // tpbc_nonzero(p) -> 0 iff p[0, 4096) is all zero.
+  pub let tpbc_nonzero : (u64) -> u64 !{mem} @{} =
+    fn (p: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Leaf OR over 512 qwords.",
+      block: {
+        xor rax, rax;
+        xor rcx, rcx;
+      tpbc_nz_loop:
+        mov r8, [rdi + rcx * 8];
+        or rax, r8;
+        add rcx, 1;
+        cmp rcx, 512;
+        jb tpbc_nz_loop;
+        ret
+      }
+    }
+
+  // tpbc_rec_set_nonce(rec, lba, gen): overwrite the record's nonce with nonce(lba, gen), tag kept.
+  pub let tpbc_rec_set_nonce : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (rec_ptr: u64) (lba: u64) (gen: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "rbx keeps rec_ptr across the call and its push aligns rsp. Two overlapping qword copies move exactly bytes [0, 12).",
+      block: {
+        push rbx;
+        mov rbx, rdi;
+        mov rdi, rsi;
+        mov rsi, rdx;
+        lea rdx, [rip + tpbc_nonce];
+        call pdxb_block_nonce;
+        lea r10, [rip + tpbc_nonce];
+        mov r11, [r10 + 0];
+        mov [rbx + 0], r11;
+        mov r11, [r10 + 4];
+        mov [rbx + 4], r11;
+        pop rbx;
+        ret
+      }
+    }
+
+  // tpbc_vol_rec(lba) -> the record's address in tpbc_meta, or 0 when the volume refuses the LBA.
+  // Every operand comes from tpbc_sb: data_lba (+88), the meta region start and the block count.
+  pub let tpbc_vol_rec : (u64) -> u64 !{mem} @{} =
+    fn (lba: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "rbx/r12/r13 keep lba, the metadata LBA and the region start across calls; three pushes align rsp.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, rdi;
+
+        lea rdi, [rip + tpbc_sb];
+        call pdxb_sb_get_meta_region_lba_start;
+        mov r13, rax;
+        lea rdi, [rip + tpbc_sb];
+        call pdxb_sb_get_meta_block_count;
+        mov rcx, rax;
+        lea r10, [rip + tpbc_sb];
+        mov rsi, [r10 + 88];             // PDXB_D_OFF_DATA_LBA
+        mov rdi, rbx;
+        mov rdx, r13;
+        call pdxb_block_meta_record_block_for_checked;
+        mov r11, 0xFFFFFFFFFFFFFFFF;     // PDXB_BMETA_LBA_INVALID
+        cmp rax, r11;
+        je tpbc_vr_none;
+        mov r12, rax;
+
+        lea r10, [rip + tpbc_sb];
+        mov rsi, [r10 + 88];
+        mov rdi, rbx;
+        call pdxb_block_meta_record_offset_for;
+        sub r12, r13;                    // metadata block index
+        shl r12, 12;
+        add rax, r12;
+        lea r10, [rip + tpbc_meta];
+        add rax, r10;
+        jmp tpbc_vr_out;
+      tpbc_vr_none:
+        xor rax, rax;
+      tpbc_vr_out:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // KATs: the production thunks against the standards' vectors.
+  // ==========================================================================
+
+  // RFC 8439 §2.8.2: seal reproduces ciphertext || tag; open recovers the plaintext and refuses
+  // a flipped ciphertext bit or a changed AAD with -3.
+  pub let test_pdxb_block_crypto_kat_aead : () -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn () -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Flat cases over the raw AEAD wrappers; r12 holds the case number and its push aligns rsp.",
+      block: {
+        push r12;
+
+        lea r10, [rip + tpbc_params];
+        lea rax, [rip + tpbc_kat_key];
+        mov [r10 + 0], rax;
+        lea rax, [rip + tpbc_kat_nonce];
+        mov [r10 + 8], rax;
+        lea rax, [rip + tpbc_kat_aad];
+        mov [r10 + 16], rax;
+        mov rax, 12;
+        mov [r10 + 24], rax;
+
+        mov r12, 1;                      // C1: seal succeeds
+        lea rdi, [rip + tpbc_params];
+        lea rsi, [rip + tpbc_kat_pt];
+        mov rdx, 114;
+        lea rcx, [rip + tpbc_out];
+        mov r8, 160;
+        lea r9, [rip + tpbc_written];
+        call pdxb_crypto_seal_raw;
+        cmp rax, 0;
+        jne tpbc_ka_fail;
+
+        mov r12, 2;                      // C2: 114 + 16 bytes written
+        mov rax, [rip + tpbc_written];
+        cmp rax, 130;
+        jne tpbc_ka_fail;
+
+        mov r12, 3;                      // C3: ciphertext || tag == RFC 8439 §2.8.2
+        lea rdi, [rip + tpbc_out];
+        lea rsi, [rip + tpbc_kat_sealed];
+        mov rdx, 130;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_ka_fail;
+
+        mov r12, 4;                      // C4: one flipped ciphertext bit -> -3
+        lea r10, [rip + tpbc_out];
+        xor rax, rax;
+        mov_b rax, [r10 + 40];
+        xor rax, 1;
+        mov_b [r10 + 40], rax;
+        lea rdi, [rip + tpbc_params];
+        lea rsi, [rip + tpbc_out];
+        mov rdx, 130;
+        lea rcx, [rip + tpbc_w];
+        mov r8, 4096;
+        lea r9, [rip + tpbc_written];
+        call pdxb_crypto_open_raw;
+        mov r11, 0xFFFFFFFFFFFFFFFD;
+        cmp rax, r11;
+        jne tpbc_ka_fail;
+
+        mov r12, 5;                      // C5: open of the vector succeeds
+        lea rdi, [rip + tpbc_params];
+        lea rsi, [rip + tpbc_kat_sealed];
+        mov rdx, 130;
+        lea rcx, [rip + tpbc_w];
+        mov r8, 4096;
+        lea r9, [rip + tpbc_written];
+        call pdxb_crypto_open_raw;
+        cmp rax, 0;
+        jne tpbc_ka_fail;
+
+        mov r12, 6;                      // C6: ... and yields the RFC plaintext
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_kat_pt];
+        mov rdx, 114;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_ka_fail;
+
+        mov r12, 7;                      // C7: shortened AAD -> -3
+        lea r10, [rip + tpbc_params];
+        mov rax, 11;
+        mov [r10 + 24], rax;
+        lea rdi, [rip + tpbc_params];
+        lea rsi, [rip + tpbc_kat_sealed];
+        mov rdx, 130;
+        lea rcx, [rip + tpbc_w];
+        mov r8, 4096;
+        lea r9, [rip + tpbc_written];
+        call pdxb_crypto_open_raw;
+        mov r11, 0xFFFFFFFFFFFFFFFD;
+        cmp rax, r11;
+        jne tpbc_ka_fail;
+
+        xor r12, r12;
+      tpbc_ka_fail:
+        mov rax, r12;
+        pop r12;
+        ret
+      }
+    }
+
+  // RFC 5869 A.1: HKDF-SHA256 extract-and-expand, L = 42.
+  pub let test_pdxb_block_crypto_kat_hkdf : () -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn () -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Two cases over the raw HKDF wrapper; one push aligns rsp.",
+      block: {
+        push r12;
+
+        lea r10, [rip + tpbc_params];
+        lea rax, [rip + tpbc_hkdf_salt];
+        mov [r10 + 0], rax;
+        mov rax, 13;
+        mov [r10 + 8], rax;
+        lea rax, [rip + tpbc_hkdf_ikm];
+        mov [r10 + 16], rax;
+        mov rax, 22;
+        mov [r10 + 24], rax;
+        lea rax, [rip + tpbc_hkdf_info];
+        mov [r10 + 32], rax;
+        mov rax, 10;
+        mov [r10 + 40], rax;
+
+        mov r12, 1;
+        lea rdi, [rip + tpbc_params];
+        mov rsi, 2;                      // extract and expand
+        lea rdx, [rip + tpbc_out];
+        mov rcx, 42;
+        call pdxb_crypto_hkdf_raw;
+        cmp rax, 0;
+        jne tpbc_kh_fail;
+
+        mov r12, 2;
+        lea rdi, [rip + tpbc_out];
+        lea rsi, [rip + tpbc_hkdf_okm];
+        mov rdx, 42;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_kh_fail;
+
+        xor r12, r12;
+      tpbc_kh_fail:
+        mov rax, r12;
+        pop r12;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // Construction.
+  // ==========================================================================
+
+  // Nonce layout LE48(lba) || LE48(gen) || 0[4], and its range gates.
+  pub let test_pdxb_block_crypto_nonce : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Flat cases over pdxb_block_nonce; one push aligns rsp.",
+      block: {
+        push r12;
+
+        mov r12, 1;
+        mov rdi, 0x123456789ABC;
+        mov rsi, 0x0FEDCBA98765;
+        lea rdx, [rip + tpbc_nonce];
+        call pdxb_block_nonce;
+        cmp rax, 0;
+        jne tpbc_no_fail;
+
+        mov r12, 2;                      // bytes 0..8: lba[0..6], gen[0..2]
+        lea r10, [rip + tpbc_nonce];
+        mov rax, [r10 + 0];
+        mov r11, 0x8765123456789ABC;
+        cmp rax, r11;
+        jne tpbc_no_fail;
+
+        mov r12, 3;                      // bytes 8..16: gen[2..6], then zero
+        mov rax, [r10 + 8];
+        mov r11, 0x0FEDCBA9;
+        cmp rax, r11;
+        jne tpbc_no_fail;
+
+        mov r12, 4;                      // gen 0 is never sealed
+        mov rdi, 1;
         mov rsi, 0;
+        lea rdx, [rip + tpbc_nonce];
+        call pdxb_block_nonce;
+        cmp rax, 0x0909;
+        jne tpbc_no_fail;
+
+        mov r12, 5;                      // gen 2^48 does not fit its field
+        mov rdi, 1;
+        mov rsi, 1;
+        shl rsi, 48;
+        lea rdx, [rip + tpbc_nonce];
+        call pdxb_block_nonce;
+        cmp rax, 0x0909;
+        jne tpbc_no_fail;
+
+        mov r12, 6;                      // lba 2^48 does not fit its field
+        mov rdi, 1;
+        shl rdi, 48;
+        mov rsi, 1;
+        lea rdx, [rip + tpbc_nonce];
+        call pdxb_block_nonce;
+        cmp rax, 0x0908;
+        jne tpbc_no_fail;
+
+        mov r12, 7;                      // largest legal pair
+        mov rdi, 0xFFFFFFFFFFFF;
+        mov rsi, 0xFFFFFFFFFFFF;
+        lea rdx, [rip + tpbc_nonce];
+        call pdxb_block_nonce;
+        cmp rax, 0;
+        jne tpbc_no_fail;
+        lea r10, [rip + tpbc_nonce];
+        mov rax, [r10 + 8];
+        mov r11, 1;
+        shl r11, 32;
+        sub r11, 1;                      // 0xFFFFFFFF
+        cmp rax, r11;
+        jne tpbc_no_fail;
+
+        mov r12, 8;
+        mov rdi, 1;
+        mov rsi, 1;
+        mov rdx, 0;
+        call pdxb_block_nonce;
+        cmp rax, 0x090B;
+        jne tpbc_no_fail;
+
+        xor r12, r12;
+      tpbc_no_fail:
+        mov rax, r12;
+        pop r12;
+        ret
+      }
+    }
+
+  // Key derivation, round trip, record contents and encrypt's argument gates.
+  pub let test_pdxb_block_crypto_roundtrip : () -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn () -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Flat cases; r12 holds the case number and its push aligns rsp.",
+      block: {
+        push r12;
+
+        mov r12, 1;                      // C1: K_blk for epoch 0
+        lea rdi, [rip + tpbc_dek];
+        lea rsi, [rip + tpbc_uuid];
+        mov rdx, 0;
+        lea rcx, [rip + tpbc_key];
+        call pdxb_block_key_derive;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
+
+        mov r12, 2;                      // C2: epoch 1 derives another key
+        lea rdi, [rip + tpbc_dek];
+        lea rsi, [rip + tpbc_uuid];
+        mov rdx, 1;
+        lea rcx, [rip + tpbc_key2];
+        call pdxb_block_key_derive;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_key2];
+        mov rdx, 32;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        je tpbc_rt_fail;
+
+        mov r12, 3;                      // C3: an all-zero DEK is refused and the output zeroed
+        lea rdi, [rip + tpbc_zero32];
+        lea rsi, [rip + tpbc_uuid];
+        mov rdx, 0;
+        lea rcx, [rip + tpbc_key2];
+        call pdxb_block_key_derive;
+        cmp rax, 0x0905;
+        jne tpbc_rt_fail;
+        lea rdi, [rip + tpbc_key2];
+        lea rsi, [rip + tpbc_zero32];
+        mov rdx, 32;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
+
+        lea rdi, [rip + tpbc_pt];
+        mov rsi, 0x1111;
+        call tpbc_fill;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_pt];
+        call tpbc_copy;
+
+        mov r12, 4;                      // C4: encrypt in place
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, 7;
+        mov rcx, 1;
+        lea r8, [rip + tpbc_rec1];
         call pdxb_block_encrypt;
-        mov r10, 0x0907;                  // LPV_CRYPTO_ERR_NO_DEK
-        cmp rax, r10;
-        jne tpbc_c1_fail;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
 
-        // ====================================================================
-        // Case 2: happy encrypt.
-        // ====================================================================
+        mov r12, 5;                      // C5: the block no longer holds the plaintext
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_pt];
+        mov rdx, 4096;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        je tpbc_rt_fail;
 
-        // Install a valid row_id + prefix.
+        mov r12, 6;                      // C6: record nonce == nonce(7, 1)
+        mov rdi, 7;
+        mov rsi, 1;
+        lea rdx, [rip + tpbc_nonce];
+        call pdxb_block_nonce;
+        lea rdi, [rip + tpbc_rec1];
+        lea rsi, [rip + tpbc_nonce];
+        mov rdx, 12;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
+
+        mov r12, 7;                      // C7: flags and reserved bytes are zero
+        lea rdi, [rip + tpbc_rec1];
+        add rdi, 28;
+        lea rsi, [rip + tpbc_zero32];
+        mov rdx, 4;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
+
+        mov r12, 8;                      // C8: decrypt restores the plaintext
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, 7;
+        mov rcx, 1;
+        lea r8, [rip + tpbc_rec1];
+        call pdxb_block_decrypt;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_pt];
+        mov rdx, 4096;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
+
+        mov r12, 9;                      // C9: gen 0 refused, block untouched
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, 7;
+        mov rcx, 0;
+        lea r8, [rip + tpbc_rec2];
+        call pdxb_block_encrypt;
+        cmp rax, 0x0909;
+        jne tpbc_rt_fail;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_pt];
+        mov rdx, 4096;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_rt_fail;
+
+        mov r12, 10;                     // C10: lba 2^48 refused
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, 1;
+        shl rdx, 48;
+        mov rcx, 1;
+        lea r8, [rip + tpbc_rec2];
+        call pdxb_block_encrypt;
+        cmp rax, 0x0908;
+        jne tpbc_rt_fail;
+
+        mov r12, 11;                     // C11: an all-zero key is refused
+        lea rdi, [rip + tpbc_zero32];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, 7;
+        mov rcx, 1;
+        lea r8, [rip + tpbc_rec2];
+        call pdxb_block_encrypt;
+        cmp rax, 0x0905;
+        jne tpbc_rt_fail;
+
+        mov r12, 12;                     // C12: NULL record
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, 7;
+        mov rcx, 1;
+        mov r8, 0;
+        call pdxb_block_encrypt;
+        cmp rax, 0x090B;
+        jne tpbc_rt_fail;
+
+        xor r12, r12;
+      tpbc_rt_fail:
+        mov rax, r12;
+        pop r12;
+        ret
+      }
+    }
+
+  // Contract §4.4: every tamper class is refused and leaves the block zeroed.
+  pub let test_pdxb_block_crypto_tamper : () -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn () -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Setup seals two generations of LBA 9, then each case decrypts a tampered copy; r12 holds the case number, rbx the expected code, two pushes plus one spacer align rsp.",
+      block: {
+        push r12;
+        push rbx;
+        push r13;                        // alignment spacer only
+
+        mov r12, 1;                      // setup: key, gen 1 of LBA 9 in c1/rec1
+        lea rdi, [rip + tpbc_dek];
+        lea rsi, [rip + tpbc_uuid];
+        mov rdx, 0;
+        lea rcx, [rip + tpbc_key];
+        call pdxb_block_key_derive;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+        lea rdi, [rip + tpbc_pt];
+        mov rsi, 0x2222;
+        call tpbc_fill;
+        lea rdi, [rip + tpbc_c1];
+        lea rsi, [rip + tpbc_pt];
+        call tpbc_copy;
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_c1];
+        mov rdx, 9;
+        mov rcx, 1;
+        lea r8, [rip + tpbc_rec1];
+        call pdxb_block_encrypt;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 2;                      // setup: gen 2 of LBA 9 in c2/rec2
+        lea rdi, [rip + tpbc_pt2];
+        mov rsi, 0x3333;
+        call tpbc_fill;
+        lea rdi, [rip + tpbc_c2];
+        lea rsi, [rip + tpbc_pt2];
+        call tpbc_copy;
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_c2];
+        mov rdx, 9;
+        mov rcx, 2;
+        lea r8, [rip + tpbc_rec2];
+        call pdxb_block_encrypt;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 3;                      // flipped ciphertext bit
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c1];
+        call tpbc_copy;
+        lea r10, [rip + tpbc_w];
+        xor rax, rax;
+        mov_b rax, [r10 + 100];
+        xor rax, 0x10;
+        mov_b [r10 + 100], rax;
+        mov rdi, 9;
+        mov rsi, 1;
+        lea rdx, [rip + tpbc_rec1];
+        mov rbx, 0x0904;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 4;                      // flipped tag bit
+        lea r10, [rip + tpbc_rec1];
+        lea r11, [rip + tpbc_rec3];
+        mov rax, [r10 + 0];
+        mov [r11 + 0], rax;
+        mov rax, [r10 + 8];
+        mov [r11 + 8], rax;
+        mov rax, [r10 + 16];
+        mov [r11 + 16], rax;
+        mov rax, [r10 + 24];
+        mov [r11 + 24], rax;
+        xor rax, rax;
+        mov_b rax, [r11 + 17];
+        xor rax, 0x80;
+        mov_b [r11 + 17], rax;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c1];
+        call tpbc_copy;
+        mov rdi, 9;
+        mov rsi, 1;
+        lea rdx, [rip + tpbc_rec3];
+        mov rbx, 0x0904;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 5;                      // block and record moved to LBA 10
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c1];
+        call tpbc_copy;
+        mov rdi, 10;
+        mov rsi, 1;
+        lea rdx, [rip + tpbc_rec1];
+        mov rbx, 0x090A;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 6;                      // ... with the record's nonce forged for LBA 10
+        lea r10, [rip + tpbc_rec1];
+        lea r11, [rip + tpbc_rec3];
+        mov rax, [r10 + 0];
+        mov [r11 + 0], rax;
+        mov rax, [r10 + 8];
+        mov [r11 + 8], rax;
+        mov rax, [r10 + 16];
+        mov [r11 + 16], rax;
+        mov rax, [r10 + 24];
+        mov [r11 + 24], rax;
+        lea rdi, [rip + tpbc_rec3];
+        mov rsi, 10;
+        mov rdx, 1;
+        call tpbc_rec_set_nonce;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c1];
+        call tpbc_copy;
+        mov rdi, 10;
+        mov rsi, 1;
+        lea rdx, [rip + tpbc_rec3];
+        mov rbx, 0x0904;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 7;                      // replayed gen 1 while the reader expects gen 2
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c1];
+        call tpbc_copy;
+        mov rdi, 9;
+        mov rsi, 2;
+        lea rdx, [rip + tpbc_rec1];
+        mov rbx, 0x090A;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 8;                      // ... with the record's nonce forged to gen 2
+        lea r10, [rip + tpbc_rec1];
+        lea r11, [rip + tpbc_rec3];
+        mov rax, [r10 + 0];
+        mov [r11 + 0], rax;
+        mov rax, [r10 + 8];
+        mov [r11 + 8], rax;
+        mov rax, [r10 + 16];
+        mov [r11 + 16], rax;
+        mov rax, [r10 + 24];
+        mov [r11 + 24], rax;
+        lea rdi, [rip + tpbc_rec3];
+        mov rsi, 9;
+        mov rdx, 2;
+        call tpbc_rec_set_nonce;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c1];
+        call tpbc_copy;
+        mov rdi, 9;
+        mov rsi, 2;
+        lea rdx, [rip + tpbc_rec3];
+        mov rbx, 0x0904;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 9;                      // a FREE record is refused even with the right nonce
+        lea r10, [rip + tpbc_rec2];
+        lea r11, [rip + tpbc_rec3];
+        mov rax, [r10 + 0];
+        mov [r11 + 0], rax;
+        mov rax, [r10 + 8];
+        mov [r11 + 8], rax;
+        mov rax, [r10 + 16];
+        mov [r11 + 16], rax;
+        mov rax, [r10 + 24];
+        mov [r11 + 24], rax;
+        mov rax, 1;                      // META_FLAG_FREE
+        mov_b [r11 + 28], rax;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c2];
+        call tpbc_copy;
+        mov rdi, 9;
+        mov rsi, 2;
+        lea rdx, [rip + tpbc_rec3];
+        mov rbx, 0x0904;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 10;                     // the current generation still opens
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c2];
+        call tpbc_copy;
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, 9;
+        mov rcx, 2;
+        lea r8, [rip + tpbc_rec2];
+        call pdxb_block_decrypt;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_pt2];
+        mov rdx, 4096;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 11;                     // another epoch's key
+        lea rdi, [rip + tpbc_dek];
+        lea rsi, [rip + tpbc_uuid];
+        mov rdx, 1;
+        lea rcx, [rip + tpbc_key];
+        call pdxb_block_key_derive;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c2];
+        call tpbc_copy;
+        mov rdi, 9;
+        mov rsi, 2;
+        lea rdx, [rip + tpbc_rec2];
+        mov rbx, 0x0904;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        mov r12, 12;                     // another volume's key (uuid differs in one bit)
+        lea rdi, [rip + tpbc_dek];
+        lea rsi, [rip + tpbc_uuid2];
+        mov rdx, 0;
+        lea rcx, [rip + tpbc_key];
+        call pdxb_block_key_derive;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_c2];
+        call tpbc_copy;
+        mov rdi, 9;
+        mov rsi, 2;
+        lea rdx, [rip + tpbc_rec2];
+        mov rbx, 0x0904;
+        call tpbc_tm_expect;
+        cmp rax, 0;
+        jne tpbc_tm_fail;
+
+        xor r12, r12;
+      tpbc_tm_fail:
+        mov rax, r12;
+        pop r13;
+        pop rbx;
+        pop r12;
+        ret
+      }
+    }
+
+  // tpbc_tm_expect(lba, gen, rec) -> 0 when decrypting tpbc_w under tpbc_key answers the code in rbx
+  // and leaves tpbc_w zeroed. rbx is the caller's (callee-saved, read only here).
+  pub let tpbc_tm_expect : (u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (lba: u64) (gen: u64) (rec_ptr: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Reads the expected code from the caller's rbx, which the callees preserve; one push aligns rsp.",
+      block: {
+        push r12;
+        mov rcx, rsi;
+        mov r8, rdx;
+        mov rdx, rdi;
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        call pdxb_block_decrypt;
+        cmp rax, rbx;
+        jne tpbc_te_bad;
+        lea rdi, [rip + tpbc_w];
+        call tpbc_nonzero;
+        cmp rax, 0;
+        jne tpbc_te_bad;
+        xor rax, rax;
+        pop r12;
+        ret;
+      tpbc_te_bad:
+        mov rax, 1;
+        pop r12;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // Sealed-key path, with sys_dek_apply mocked (contract §2.3).
+  // ==========================================================================
+
+  pub let test_pdxb_block_crypto_sealed : () -> u64 !{crypto, mem, sysreg} @{paideia.crypto} =
+    fn () -> unsafe {
+      effects: {crypto, mem, sysreg}, capabilities: {paideia.crypto},
+      justification: "Mock gate on: checks the v2 marshalling (mode, gen), record packing, the record gates that run before the syscall, and the SDA mapping. r12 holds the case number and its push aligns rsp; pdxb_crypto_init restores the gate.",
+      block: {
+        push r12;
+        call pdxb_crypto_init;
+
+        mov r12, 1;                      // C1: no row installed
+        lea rdi, [rip + tpbc_frame];
+        mov rsi, 4;
+        mov rdx, 5;
+        lea rcx, [rip + tpbc_rec1];
+        call pdxb_block_encrypt_sealed;
+        cmp rax, 0x0907;
+        jne tpbc_se_fail;
+
         mov rdi, 3;
         call pdxb_crypto_set_dek_row_id;
-        mov rdi, 0xC0FFEE;
-        call pdxb_crypto_set_volume_prefix;
-
-        // Enable mock, set rax = 0 (SDA_OK).
-        lea r11, [rip + _lpv_crypto_syscall_mock_enable];
+        lea r10, [rip + _lpv_crypto_syscall_mock_enable];
         mov rax, 1;
-        mov [r11 + 0], rax;
-        lea r11, [rip + _lpv_crypto_syscall_mock_rax];
+        mov [r10 + 0], rax;
+        lea r10, [rip + _lpv_crypto_syscall_mock_rax];
         xor rax, rax;
-        mov [r11 + 0], rax;
+        mov [r10 + 0], rax;
+        lea rdi, [rip + tpbc_frame];
+        mov rsi, 0x4444;
+        call tpbc_fill;
+        lea r10, [rip + tpbc_frame];
+        mov rax, 0x1817161514131211;     // the "kernel's" tag
+        mov [r10 + 4096], rax;
+        mov rax, 0x201F1E1D1C1B1A19;
+        mov [r10 + 4104], rax;
 
-        mov rdi, 0x1000;
+        mov r12, 2;                      // C2: seal, mode 2, gen in a4
+        lea rdi, [rip + tpbc_frame];
         mov rsi, 4;
-        call pdxb_block_encrypt;
+        mov rdx, 5;
+        lea rcx, [rip + tpbc_rec1];
+        call pdxb_block_encrypt_sealed;
         cmp rax, 0;
-        jne tpbc_c2_fail;
+        jne tpbc_se_fail;
+        mov rax, [rip + _lpv_crypto_syscall_mock_mode];
+        cmp rax, 2;
+        jne tpbc_se_fail;
+        mov rax, [rip + _lpv_crypto_syscall_mock_gen];
+        cmp rax, 5;
+        jne tpbc_se_fail;
 
-        // ====================================================================
-        // Case 3: happy decrypt.
-        // ====================================================================
-
-        // mock_enable + mock_rax already set from case 2 (both still 0 / 1).
-        mov rdi, 0x1000;
-        mov rsi, 4;
-        call pdxb_block_decrypt;
+        mov r12, 3;                      // C3: record = nonce(4, 5) || frame tag || 0
+        mov rdi, 4;
+        mov rsi, 5;
+        lea rdx, [rip + tpbc_nonce];
+        call pdxb_block_nonce;
+        lea rdi, [rip + tpbc_rec1];
+        lea rsi, [rip + tpbc_nonce];
+        mov rdx, 12;
+        call tpbc_memcmp;
         cmp rax, 0;
-        jne tpbc_c3_fail;
+        jne tpbc_se_fail;
+        lea rdi, [rip + tpbc_rec1];
+        add rdi, 12;
+        lea rsi, [rip + tpbc_frame];
+        add rsi, 4096;
+        mov rdx, 16;
+        call tpbc_memcmp;
+        cmp rax, 0;
+        jne tpbc_se_fail;
 
-        // ====================================================================
-        // Case 4: AEAD fail (decrypt).
-        //   mock_rax = 4 (SDA_AEAD_FAIL) -> LPV_CRYPTO_ERR_AEAD_FAIL (0x0903).
-        // ====================================================================
-
-        lea r11, [rip + _lpv_crypto_syscall_mock_rax];
-        mov rax, 4;
-        mov [r11 + 0], rax;
-
-        mov rdi, 0x1000;
+        mov r12, 4;                      // C4: open, mode 3, the record's tag staged in the frame
+        lea r10, [rip + tpbc_frame];
+        xor rax, rax;
+        mov [r10 + 4096], rax;
+        mov [r10 + 4104], rax;
+        lea rdi, [rip + tpbc_frame];
         mov rsi, 4;
-        call pdxb_block_decrypt;
-        mov r10, 0x0903;                  // LPV_CRYPTO_ERR_AEAD_FAIL
-        cmp rax, r10;
-        jne tpbc_c4_fail;
+        mov rdx, 5;
+        lea rcx, [rip + tpbc_rec1];
+        call pdxb_block_decrypt_sealed;
+        cmp rax, 0;
+        jne tpbc_se_fail;
+        mov rax, [rip + _lpv_crypto_syscall_mock_mode];
+        cmp rax, 3;
+        jne tpbc_se_fail;
+        lea r10, [rip + tpbc_frame];
+        mov rax, [r10 + 4096];
+        mov r11, 0x1817161514131211;
+        cmp rax, r11;
+        jne tpbc_se_fail;
 
-        // ====================================================================
-        // Case 5: LBA exhausted.
-        //   mock_rax = 3 (SDA_INVALID_LBA) -> LPV_CRYPTO_ERR_LBA_EXHAUSTED
-        //   (0x0908).  LBA = 2^48 is staged via movabs.
-        // ====================================================================
-
-        lea r11, [rip + _lpv_crypto_syscall_mock_rax];
-        mov rax, 3;
-        mov [r11 + 0], rax;
-
-        mov rdi, 0x1000;
-        mov rsi, 1;
-        shl rsi, 48;                      // lba = 1 << 48 = 2^48
-        call pdxb_block_encrypt;
-        mov r10, 0x0908;                  // LPV_CRYPTO_ERR_LBA_EXHAUSTED
-        cmp rax, r10;
-        jne tpbc_c5_fail;
-
-        // ====================================================================
-        // Case 6: Invalid row (kernel-side stale row).
-        //   mock_rax = 1 (SDA_INVALID_ROW) -> LPV_CRYPTO_ERR_NO_DEK (0x0907).
-        // ====================================================================
-
-        lea r11, [rip + _lpv_crypto_syscall_mock_rax];
-        mov rax, 1;
-        mov [r11 + 0], rax;
-
-        mov rdi, 0x1000;
+        mov r12, 5;                      // C5: a pre-v2 kernel refuses mode 3; frame zeroed
+        lea r10, [rip + _lpv_crypto_syscall_mock_rax];
+        mov rax, 5;                      // SDA_INVALID_MODE
+        mov [r10 + 0], rax;
+        lea rdi, [rip + tpbc_frame];
         mov rsi, 4;
-        call pdxb_block_encrypt;
-        mov r10, 0x0907;                  // LPV_CRYPTO_ERR_NO_DEK
-        cmp rax, r10;
-        jne tpbc_c6_fail;
+        mov rdx, 5;
+        lea rcx, [rip + tpbc_rec1];
+        call pdxb_block_decrypt_sealed;
+        cmp rax, 0x0906;
+        jne tpbc_se_fail;
+        lea rdi, [rip + tpbc_frame];
+        call tpbc_nonzero;
+        cmp rax, 0;
+        jne tpbc_se_fail;
 
-        // ====================================================================
-        // Cleanup: scrub all PFS-14 .bss variables so a sibling test
-        // that runs AFTER this one does not inherit stale state.
-        // ====================================================================
-        lea r11, [rip + _lpv_dek_row_id];
-        mov rax, 0xFFFFFFFFFFFFFFFF;
-        mov [r11 + 0], rax;
-        lea r11, [rip + _lpv_volume_prefix];
-        xor rax, rax;
-        mov [r11 + 0], rax;
-        lea r11, [rip + _lpv_crypto_syscall_mock_enable];
-        xor rax, rax;
-        mov [r11 + 0], rax;
-        lea r11, [rip + _lpv_crypto_syscall_mock_rax];
-        xor rax, rax;
-        mov [r11 + 0], rax;
-
-        // All six cases passed.
-        xor rax, rax;
-        ret;
-
-      tpbc_c1_fail:
-        mov rax, 1;
-        ret;
-
-      tpbc_c2_fail:
-        mov rax, 2;
-        ret;
-
-      tpbc_c3_fail:
-        mov rax, 3;
-        ret;
-
-      tpbc_c4_fail:
-        mov rax, 4;
-        ret;
-
-      tpbc_c5_fail:
-        mov rax, 5;
-        ret;
-
-      tpbc_c6_fail:
+        mov r12, 6;                      // C6: SDA_INVALID_GEN
+        lea r10, [rip + _lpv_crypto_syscall_mock_rax];
         mov rax, 6;
-        ret;
+        mov [r10 + 0], rax;
+        lea rdi, [rip + tpbc_frame];
+        mov rsi, 4;
+        mov rdx, 5;
+        lea rcx, [rip + tpbc_rec2];
+        call pdxb_block_encrypt_sealed;
+        cmp rax, 0x0909;
+        jne tpbc_se_fail;
+
+        mov r12, 7;                      // C7: a stale record is refused before the syscall
+        lea r10, [rip + _lpv_crypto_syscall_mock_mode];
+        mov rax, 0x77;
+        mov [r10 + 0], rax;
+        lea rdi, [rip + tpbc_frame];
+        mov rsi, 4;
+        mov rdx, 6;
+        lea rcx, [rip + tpbc_rec1];
+        call pdxb_block_decrypt_sealed;
+        cmp rax, 0x090A;
+        jne tpbc_se_fail;
+        mov rax, [rip + _lpv_crypto_syscall_mock_mode];
+        cmp rax, 0x77;
+        jne tpbc_se_fail;
+
+        mov r12, 8;                      // C8: gen 0 is refused before the syscall
+        lea rdi, [rip + tpbc_frame];
+        mov rsi, 4;
+        mov rdx, 0;
+        lea rcx, [rip + tpbc_rec2];
+        call pdxb_block_encrypt_sealed;
+        cmp rax, 0x0909;
+        jne tpbc_se_fail;
+        mov rax, [rip + _lpv_crypto_syscall_mock_mode];
+        cmp rax, 0x77;
+        jne tpbc_se_fail;
+
+        xor r12, r12;
+      tpbc_se_fail:
+        call pdxb_crypto_init;
+        mov rax, r12;
+        pop r12;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // #2734: write and read through a simulated volume. Data region 16..272, so the metadata
+  // region starts at 272 with two blocks; LBAs 16 and 143 share metadata block 0, 144 opens block 1.
+  // ==========================================================================
+
+  pub let test_pdxb_block_crypto_volume : () -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn () -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Superblock anchors are stamped and read back through the accessors; every record address comes from tpbc_vol_rec. r12 holds the case number, rbx a record address; three pushes align rsp.",
+      block: {
+        push r12;
+        push rbx;
+        push r13;
+
+        mov r12, 1;                      // superblock: uuid, data region, anchors
+        lea r10, [rip + tpbc_sb];
+        lea r11, [rip + tpbc_uuid];
+        mov rax, [r11 + 0];
+        mov [r10 + 8], rax;
+        mov rax, [r11 + 8];
+        mov [r10 + 16], rax;
+        mov rax, 16;
+        mov [r10 + 88], rax;             // data_lba
+        mov rax, 256;
+        mov [r10 + 96], rax;             // data_bcount
+        mov rdi, 256;
+        call pdxb_block_meta_region_block_count;
+        cmp rax, 2;
+        jne tpbc_vo_fail;
+        lea rdi, [rip + tpbc_sb];
+        mov rsi, rax;
+        call pdxb_sb_set_meta_block_count;
+        lea rdi, [rip + tpbc_sb];
+        mov rsi, 272;
+        call pdxb_sb_set_meta_region_lba_start;
+        lea rdi, [rip + tpbc_sb];
+        mov rsi, 0;
+        call pdxb_sb_set_epoch_counter;
+
+        mov r12, 2;                      // K_blk from the superblock's uuid and epoch
+        lea rdi, [rip + tpbc_sb];
+        call pdxb_sb_get_epoch_counter;
+        mov rdx, rax;
+        lea rdi, [rip + tpbc_dek];
+        lea rsi, [rip + tpbc_sb];
+        add rsi, 8;
+        lea rcx, [rip + tpbc_key];
+        call pdxb_block_key_derive;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+
+        mov r12, 3;                      // record addresses
+        mov rdi, 143;
+        call tpbc_vol_rec;
+        lea r10, [rip + tpbc_meta];
+        add r10, 4064;
+        cmp rax, r10;
+        jne tpbc_vo_fail;
+        mov rdi, 144;
+        call tpbc_vol_rec;
+        lea r10, [rip + tpbc_meta];
+        add r10, 4096;
+        cmp rax, r10;
+        jne tpbc_vo_fail;
+        mov rdi, 272;                    // past the data region: no record
+        call tpbc_vol_rec;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+
+        mov r12, 4;                      // write LBAs 16, 143, 144 at gen 1
+        mov rdi, 16;
+        mov rsi, 0;
+        mov rdx, 0x5016;
+        mov rcx, 1;
+        call tpbc_vol_write;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+        mov rdi, 143;
+        mov rsi, 1;
+        mov rdx, 0x5143;
+        mov rcx, 1;
+        call tpbc_vol_write;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+        mov rdi, 144;
+        mov rsi, 2;
+        mov rdx, 0x5144;
+        mov rcx, 1;
+        call tpbc_vol_write;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+
+        mov r12, 5;                      // read all three back; neighbours left intact
+        mov rdi, 16;
+        mov rsi, 0;
+        mov rdx, 0x5016;
+        mov rcx, 1;
+        call tpbc_vol_read;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+        mov rdi, 143;
+        mov rsi, 1;
+        mov rdx, 0x5143;
+        mov rcx, 1;
+        call tpbc_vol_read;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+        mov rdi, 144;
+        mov rsi, 2;
+        mov rdx, 0x5144;
+        mov rcx, 1;
+        call tpbc_vol_read;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+
+        mov r12, 6;                      // a never-written LBA has a zero record: refused
+        mov rdi, 17;
+        call tpbc_vol_rec;
+        mov rbx, rax;
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, 17;
+        mov rcx, 1;
+        mov r8, rbx;
+        call pdxb_block_decrypt;
+        cmp rax, 0x090A;
+        jne tpbc_vo_fail;
+
+        mov r12, 7;                      // the WAL pair names the same metadata block
+        mov rdi, 144;
+        mov rsi, 16;
+        mov rdx, 272;
+        lea rcx, [rip + tpbc_pair];
+        call pdxb_block_meta_record_wal_pair;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+        lea r10, [rip + tpbc_pair];
+        mov rax, [r10 + 0];
+        cmp rax, 144;
+        jne tpbc_vo_fail;
+        mov rax, [r10 + 8];
+        cmp rax, 273;
+        jne tpbc_vo_fail;
+
+        mov r12, 8;                      // rewrite LBA 16 at gen 2: gen 2 reads, gen 1 is stale
+        mov rdi, 16;
+        mov rsi, 0;
+        mov rdx, 0x6016;
+        mov rcx, 2;
+        call tpbc_vol_write;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+        mov rdi, 16;
+        mov rsi, 0;
+        mov rdx, 0x6016;
+        mov rcx, 2;
+        call tpbc_vol_read;
+        cmp rax, 0;
+        jne tpbc_vo_fail;
+        mov rdi, 16;
+        mov rsi, 0;
+        mov rdx, 0x6016;
+        mov rcx, 1;
+        call tpbc_vol_read;
+        cmp rax, 0x090A;
+        jne tpbc_vo_fail;
+
+        xor r12, r12;
+      tpbc_vo_fail:
+        mov rax, r12;
+        pop r13;
+        pop rbx;
+        pop r12;
+        ret
+      }
+    }
+
+  // tpbc_vol_write(lba, slot, seed, gen) -> pdxb_block_encrypt's code: fill data slot `slot` with
+  // pattern `seed` and seal it in place, its record going straight into the metadata image.
+  pub let tpbc_vol_write : (u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (lba: u64) (slot: u64) (seed: u64) (gen: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "rbx/r12/r13/r14 keep lba, the slot address, gen and the record across calls; five pushes align rsp.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        push r14;
+        push r15;
+        mov rbx, rdi;
+        mov r13, rcx;
+        shl rsi, 12;
+        lea r12, [rip + tpbc_disk];
+        add r12, rsi;
+        mov rdi, r12;
+        mov rsi, rdx;
+        call tpbc_fill;
+        mov rdi, rbx;
+        call tpbc_vol_rec;
+        mov r14, rax;
+        lea rdi, [rip + tpbc_key];
+        mov rsi, r12;
+        mov rdx, rbx;
+        mov rcx, r13;
+        mov r8, r14;
+        call pdxb_block_encrypt;
+        pop r15;
+        pop r14;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // tpbc_vol_read(lba, slot, seed, gen) -> 0 when slot `slot` opens at (lba, gen) to pattern `seed`,
+  // else pdxb_block_decrypt's code (or 1 for a wrong plaintext).
+  pub let tpbc_vol_read : (u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (lba: u64) (slot: u64) (seed: u64) (gen: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Decrypts a copy in tpbc_w so the slot keeps its ciphertext; rbx/r12-r15 keep the arguments across calls, five pushes align rsp.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        push r14;
+        push r15;
+        mov rbx, rdi;
+        mov r13, rcx;
+        mov r15, rdx;
+        shl rsi, 12;
+        lea r12, [rip + tpbc_disk];
+        add r12, rsi;
+        lea rdi, [rip + tpbc_w];
+        mov rsi, r12;
+        call tpbc_copy;
+        mov rdi, rbx;
+        call tpbc_vol_rec;
+        mov r14, rax;
+        lea rdi, [rip + tpbc_key];
+        lea rsi, [rip + tpbc_w];
+        mov rdx, rbx;
+        mov rcx, r13;
+        mov r8, r14;
+        call pdxb_block_decrypt;
+        cmp rax, 0;
+        jne tpbc_vrd_out;
+        lea rdi, [rip + tpbc_pt];
+        mov rsi, r15;
+        call tpbc_fill;
+        lea rdi, [rip + tpbc_w];
+        lea rsi, [rip + tpbc_pt];
+        mov rdx, 4096;
+        call tpbc_memcmp;
+      tpbc_vrd_out:
+        pop r15;
+        pop r14;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
       }
     }
 }

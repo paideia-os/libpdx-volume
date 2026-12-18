@@ -372,8 +372,8 @@ Full contracts in each module's own header + `design/architecture.md`
   contract shared by `_check` / `_commit`.
 - **`src/pdxb_crypto.pdx`** — `KIND_KEK = 0x1A2`; `pdxb_kek_derive`
   (Argon2id RFC 9106 profile); `pdxb_dek_wrap` / `_unwrap` (ChaCha20-
-  Poly1305); `pdxb_block_encrypt` / `_decrypt` stubs pending
-  paired-block layout.
+  Poly1305); `pdxb_block_encrypt` / `_decrypt` real since v1.5.0
+  (see V1.5.0 below).
 - **`src/mount_deps.pdx`** — `PDDP_MAGIC = 0x50444450`; per-dep entry
   128 bytes; `mount_deps_parse` real body; `mount_table_sort_by_deps`
   stub pending Kahn's-algorithm body.
@@ -410,6 +410,15 @@ Full contracts in each module's own header. Every symbol below is additive.
   `design/pdxfs/block-crypto-contract.md` §5 (paideia-os repo).
 - **`src/pdxb_superblock.pdx`** — `pdxb_sb_get/set_epoch_counter`,
   `_meta_region_lba_start`, `_meta_block_count`.
+
+==== V1.5.0 API changes (index)
+Construction, nonce discipline and tamper limits: `design/pdxfs/block-crypto-contract.md` (paideia-os repo).
+
+- **`src/pdxb_crypto.pdx`** — `pdxb_block_key_derive(dek_ptr, uuid_ptr,
+  epoch, out_key_ptr)`; `pdxb_block_nonce(lba, gen, out_ptr)`;
+  `pdxb_block_encrypt` / `_decrypt(key_ptr, block_ptr, lba, gen,
+  rec_ptr)`; `pdxb_block_encrypt_sealed` / `_decrypt_sealed(frame_ptr,
+  lba, gen, rec_ptr)` over `sys_dek_apply`. Not reentrant (module scratch).
 
 ==== QUOTAS
 The quota subsystem exposes two on-wire layouts that a caller MUST

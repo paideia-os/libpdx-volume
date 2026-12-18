@@ -804,24 +804,12 @@ mount-deps anchor. `PDXB_FLAG_ENCRYPTED` gates version 2. The signature covers
 [0, 696) with the clean-unmount bit and `mount_gen` read as zero, since the kernel
 writes both at umount without the signing key.
 
-### 11.4 Per-block AEAD -- paired-block scheme (M5-002 #30, deferred body)
+### 11.4 Per-block AEAD -- paired-block scheme
 
-`pdxb_block_encrypt` / `pdxb_block_decrypt` (`src/pdxb_crypto.pdx`)
-are STUBS at v1.1.0 pending the paired-block-vs-inline-trailer
-decision that the M5-002 issue brief's own trade-off write-up
-requested. This library commits to the **paired-block scheme**:
-data_lba is 4096 bytes of ciphertext; a per-16-block metadata block
-at some computed metadata_lba holds 16 × (12-byte nonce + 16-byte
-tag) = 448 bytes per meta-block. Rationale: paideia-os block devices
-are frozen at 4KiB addressable units; the inline-trailer scheme
-(4124-byte on-disk unit) would require every block driver to expose
-a 4KiB+28B unit, cascading across R51 storage code that isn't in
-scope here. The 2× metadata-read overhead is bounded and cacheable.
-
-Consumers (mkfs.pdxfs, mount.pdxfs) need to agree on WHERE the
-metadata blocks live (interleaved every N data blocks vs a dedicated
-metadata-table region at the tail of the data zone) before the real
-body ships — that agreement is the follow-up.
+Data blocks stay 4096 bytes of ciphertext; nonce and tag live in 32-byte records, 128 per metadata block,
+in a region after the data region. An inline 4124-byte unit would change every block driver's addressing
+unit. paideia-os `design/pdxfs/block-crypto-contract.md` owns the construction (§1) and layout (§5);
+`src/pdxb_crypto.pdx` and `src/pdxb_block_meta.pdx` implement them.
 
 ### 11.5 Snapshot chain (M3-002 #26)
 

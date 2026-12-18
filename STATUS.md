@@ -406,32 +406,8 @@ paideia-os tree so the smoke witness (#24) can run for real.
 Deferred to a future patch/minor release (see `CHANGELOG.md`'s semver
 policy):
 
-- **`pdxb_block_encrypt` / `pdxb_block_decrypt` real bodies —
-  LANDED (v1.1.10, PFS-14 wave).** The paired-block AEAD contract
-  frozen at PFS-05 (`design/pdxfs/block-crypto-contract.md`,
-  paideia-os/paideia-os#2572) has its real bodies landed as of
-  v1.1.10: a Path-B kernel-side design where the 32-byte DEK never
-  leaves kernel space (`sys_dek_apply` sysno 137 on the paideia-os
-  side owns the ChaCha20-Poly1305 encrypt/decrypt + nonce
-  derivation), and the library bodies are two-arg `(buf_ptr, lba)`
-  thin marshallers around that syscall. Preconditions: mount.pdxfs
-  installs the mount's dek_row_id (from `sys_dek_seal`'s return) +
-  the volume_prefix (first 4 bytes of superblock kdf_salt) via
-  `pdxb_crypto_set_dek_row_id` / `pdxb_crypto_set_volume_prefix`
-  BEFORE the first block I/O. See `CHANGELOG.md` 1.1.10 entry for
-  the full inventory; six-case mock-syscall test driver at
-  `tests/test_pdxb_block_crypto.pdx`.
-- **`pdxb_block_meta.pdx` + three superblock accessor pairs —
-  DEFERRED to PFS-14b.** The on-disk paired-metadata module per
-  PFS-05 §5 (32-byte records of nonce[12] + tag[16] + flags[1] +
-  reserved[3], 128 records per metadata block, tail-of-data-region
-  layout) plus `pdxb_sb_get/set_epoch_counter` /
-  `_meta_region_lba_start` / `_meta_block_count` at `sb+268/+276/+284`
-  per PFS-05 §5.3 are a separate landing. Scope driver: the v1.1.10
-  bodies carry the tag INLINE at `buf+4096..buf+4112` for a
-  single-buffer AEAD transport; persisting that tag to a paired
-  metadata block (with mkfs.pdxfs wire-up for
-  `meta_region_lba_start` + WAL atomicity) is PFS-14b's own ticket.
+- **Block crypto:** landed in v1.5.0 (PDXB-BLK-v1, `design/pdxfs/block-crypto-contract.md`).
+- **`pdxb_block_meta` and the superblock anchors:** landed in v1.2.0.
 - **Dual-sign + mirror-push run.** Blocked on (a) the paideia-as
   toolchain reachable in CI, (b) the `pkgs.paideia-os` mirror endpoint
   standing (does not exist as of R53 close), and (c) a live
@@ -489,9 +465,15 @@ internal shape.
 - Mirrored constants: `MTE_OFF_MOUNTPOINT_PATH_HASH`/`MTE_SUMMARY_BYTES_V2` with `LPV_MTF_ROW_*`; `LPV_MTNP_ERR_*` with `LPV_MTR_ERR_*`.
 - `mount_table_find_by_path` uses module-level scratch, so it is not reentrant.
 - PFS-05-IMPL/PFS-14b (#2730, #2734): `pdxb_block_meta` codec, superblock anchors at +268/+276/+284, band 0x0C00 `LPV_BMETA_*` (see `design/pdxfs/block-meta-record-codec.md`).
-- Not done: WAL enlistment (PFS-11), QEMU round trip (needs a mkfs `--size`), `doc/libpdx-volume.pdxdoc`.
+- Not done: WAL enlistment (PFS-11), QEMU round trip (needs a mkfs `--size`).
 - `mov_b` does not zero-extend: every byte load whose full register is read needs `xor reg, reg` first.
 
 ## v1.4.0
 
 - paideia-os#2750: real `pdxb_verify_superblock` / `pdxb_verify_inode_tail` (key pointer, `LPV_E_VER_*`), `pdxb_sb_is_unsigned`. Fails closed until the satellite runtime carries an ML-DSA verifier.
+
+## v1.5.0
+
+- paideia-os#2730, #2734: PDXB-BLK-v1 block encrypt/decrypt (HKDF-SHA256 per-volume key, ChaCha20-Poly1305, nonce from (lba, gen), record in `pdxb_block_meta`). Sealed path needs the kernel `sys_dek_apply` modes 2/3 and fails closed until they land.
+- Not done: gen source in the authenticated block pointer and WAL enlistment (PFS-11), `keyd` deriving and sealing K_blk (#2579).
+- The ChaCha20-Poly1305 and HKDF thunks allocate from the runtime's never-freeing bump pool: about 4 KiB per block op, leaving plaintext in leaked heap. The fix is a detached in-place thunk in paideia-as.

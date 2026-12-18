@@ -146,3 +146,4 @@
 
 # v1.2.0: pdxb_block_meta, the pdxb_sb_{get,set}_{epoch_counter,meta_region_lba_start,meta_block_count} accessors, mount_table_find_by_path, mount_table_normalise_path and the path-hash accessors need no capability. Error band 0x0C00 (LPV_BMETA_*) is declared in lpv_errors.pdx.
 # v1.4.0: pdxb_verify_superblock / pdxb_verify_inode_tail take {crypto, mem} @{paideia.crypto}; pdxb_sb_is_unsigned and pdxb_verify_rc need no capability.
+# v1.5.0: pdxb_block_key_derive / pdxb_block_encrypt / pdxb_block_decrypt take {crypto, mem} @{paideia.crypto}; the _sealed forms add {sysreg} (sys_dek_apply); pdxb_block_nonce needs no capability.

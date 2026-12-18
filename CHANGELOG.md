@@ -1,5 +1,22 @@
 # libpdx-volume — CHANGELOG
 
+## 1.5.0 (paideia-os#2730, #2734)
+
+### Changed
+
+- `pdxb_block_encrypt` / `pdxb_block_decrypt` implement PDXB-BLK-v1 (paideia-os `design/pdxfs/block-crypto-contract.md` §1) with the key in hand: `(key_ptr, block_ptr, lba, gen, rec_ptr)`. The nonce `LE48(lba) || LE48(gen)` and the tag go into a `pdxb_block_meta` record. Decrypt refuses a stale record and zeroes the block on every failure.
+- The sealed-key path moves to `pdxb_block_encrypt_sealed` / `_decrypt_sealed` `(frame_ptr, lba, gen, rec_ptr)` over `sys_dek_apply` modes 2/3. A kernel without them answers `LPV_CRYPTO_ERR_SYSCALL`.
+- `pdxb_dek_wrap` / `pdxb_dek_unwrap` align rsp at the AEAD call.
+
+### Added
+
+- `pdxb_block_key_derive` (HKDF-SHA256), `pdxb_block_nonce`, `LPV_CRYPTO_ERR_GEN_RANGE` (0x0909), `_STALE` (0x090A), `_NULL_PTR` (0x090B).
+- `test_pdxb_block_crypto`: RFC 8439 §2.8.2 and RFC 5869 A.1 vectors, tamper and replay, sealed path, a simulated-volume round trip. paideia-os `tools/l2/tests/pdxb_block_crypto.rs` checks the construction against RustCrypto.
+
+### Removed
+
+- `pdxb_crypto_set_volume_prefix` / `_get_volume_prefix` and the v1 `volume_prefix || LE64(lba)` nonce, which repeated on every rewrite of an LBA. Nothing outside this library called them.
+
 ## 1.4.0 (paideia-os#2750)
 
 ### Changed
