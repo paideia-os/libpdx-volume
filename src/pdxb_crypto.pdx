@@ -163,8 +163,9 @@ module PdxbCrypto = structure {
         mov rsi, r8;                     // out_ptr = out_kek_ptr
         mov rdx, 32;                     // out_len = LPV_KEK_LEN
 
-        // rsp%16 == 8 here on purpose: the 3-arg wrapper pushes two qwords, so the thunk is aligned.
+        sub rsp, 8;                      // entry rsp%16 == 8; the callee expects 0 at the call
         call pdxb_crypto_argon2id_raw;
+        add rsp, 8;
 
         cmp rax, 0;
         jne lpv_cr_kd_fail;

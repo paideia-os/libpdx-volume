@@ -1,5 +1,9 @@
 # libpdx-volume — CHANGELOG
 
+## 1.5.1 (paideia-as v0.43.4)
+
+- `pdxb_kek_derive` aligns its call to `pdxb_crypto_argon2id_raw`; paideia-as#1625 removed the wrapper's compensating push. Needs paideia-as >= 0.43.4.
+
 ## 1.5.0 (paideia-os#2730, #2734)
 
 ### Changed
