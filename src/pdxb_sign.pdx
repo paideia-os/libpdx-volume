@@ -389,24 +389,31 @@ module PdxbSign = structure {
   // (caller-save, clobbered by the call) are used freely as scratch
   // before the call and never read after it.
   // ==========================================================================
+  let mut _pdxb_sign_msg : [u64; 87] = uninit @align(8)
+
   pub let pdxb_sign_superblock : (u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
     fn (sb_ptr: u64) (seed_ptr: u64) (out_sig_ptr: u64) (out_sig_len: u64) -> unsafe {
       effects: {crypto, mem}, capabilities: {paideia.crypto},
-      justification: "libpdx-volume.M3-001 (#7) + R91-XREPO.M1 Phase D (satellite-runtime-shim §3.2 + Step 6): pdxb_sign_superblock. Gate: cmp rcx,3309 (MLDSA65_SIG_LEN); jb too_short -- returns PDXB_SIGN_ERR without calling the intrinsic. Body: marshal SysV args for MlDsa65::sign(seed_ptr, msg_ptr, msg_len, sig_out_ptr) -- new rdi=seed_ptr (old rsi), new rsi=msg_ptr=sb_ptr (old rdi), new rdx=696 (PDXB_SIGN_MSG_LEN, the volume-fs-substrate.md sec2.1 signed range [0,696)), new rcx=sig_out_ptr (old rdx) -- staged through r10 (saved sb_ptr)/r11 (saved out_sig_ptr) since rdi and rdx's old values are each needed after their register slot is overwritten by the other's new value. call pdxb_sign_mldsa65_raw; cmp rax,0; je ok (rax=3309, ret). Non-zero return path: check for PDX_MLDSA_ERR_NO_SIGNER (i64 -6 = 0xFFFFFFFFFFFFFFFA, the fail-closed satellite-runtime-shim signer stub -- see the PDXB_SIGN_ERR_NO_SIGNER decl in the module header) first, staged into r10 via MOVABS then compared register-to-register (matches pdxb_crypto.pdx::pdxb_dek_unwrap's own -3 tag-mismatch discrimination pattern); je no_signer path returns PDXB_SIGN_ERR_NO_SIGNER (0xFFFFFFFFFFFFFFFA) unchanged. Any other non-zero: return the generic PDXB_SIGN_ERR (0xFFFFFFFFFFFFFFFF). This surfacing is the §3.2 R4 mitigation (no fail-closed signer masquerading as success). No push/pop -- nothing survives the call except rax. No add reg,[mem]. No byte loads. No test; every check is cmp. Labels prefixed pdxb_sign_ss_.",
+      justification: "Signs a copy of [0, PDXB_SIGN_MSG_LEN) in which the clean-unmount bit and mount_gen read as zero: the kernel writes that session state at umount without the key (volume-fs-substrate.md §2.1).",
       block: {
         cmp rcx, 3309;
         jb  pdxb_sign_ss_too_short;
+        sub rsp, 8;
 
-        // Stage sb_ptr and out_sig_ptr before rdi/rdx are overwritten.
-        mov r10, rdi;                    // r10 = sb_ptr (will become msg_ptr)
-        mov r11, rdx;                    // r11 = out_sig_ptr (will become sig_out_ptr)
+        push rsi;                        // seed_ptr
+        push rdx;                        // out_sig_ptr
+        lea rsi, [rip + _pdxb_sign_msg];
+        call pdxb_sb_signed_bytes;       // rdi = sb_ptr
+        pop r11;
+        pop rsi;
+        lea r10, [rip + _pdxb_sign_msg];
 
-        mov rdi, rsi;                    // rdi = seed_ptr
-        mov rsi, r10;                    // rsi = msg_ptr (sb_ptr)
-        mov rdx, 696;                    // rdx = msg_len (PDXB_SIGN_MSG_LEN)
-        mov rcx, r11;                    // rcx = sig_out_ptr
-
+        mov rdi, rsi;                    // seed_ptr
+        mov rsi, r10;                    // msg_ptr
+        mov rdx, 696;                    // PDXB_SIGN_MSG_LEN
+        mov rcx, r11;                    // sig_out_ptr
         call pdxb_sign_mldsa65_raw;
+        add rsp, 8;
 
         cmp rax, 0;
         jne pdxb_sign_ss_nonzero;

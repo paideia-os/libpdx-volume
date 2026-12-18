@@ -1,0 +1,103 @@
+// The signed message zeroes only the session state the kernel writes at umount (clean bit,
+// mount_gen), copies everything else, and leaves the superblock untouched. Also pins the
+// flag bits libpdx-volume owns. Returns 0, or the failing case number.
+
+module TestPdxbSignedBytes = structure {
+
+  pub let mut tpsb_sb  : [u64; 87] = uninit @align(8)
+  pub let mut tpsb_msg : [u64; 87] = uninit @align(8)
+  pub let mut tpsb_sum : [u64; 22] = uninit @align(8)
+
+  pub let test_pdxb_signed_bytes_run : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Fixture qword i holds i + 0x100 so a dropped or shifted copy shows; flags and mount_gen get distinct values.",
+      block: {
+        push rbx;
+
+        lea r10, [rip + tpsb_sb];
+        xor rcx, rcx;
+      tpsb_fill:
+        cmp rcx, 87;
+        jae tpsb_filled;
+        mov rax, rcx;
+        add rax, 0x100;
+        mov [r10 + rcx * 8], rax;
+        add rcx, 1;
+        jmp tpsb_fill;
+      tpsb_filled:
+        mov rax, 0x13;                   // clean | root | encrypted
+        mov_d [r10 + 28], rax;
+        mov rax, 7;
+        mov [r10 + 112], rax;            // mount_gen
+
+        // C1: returns PDXB_SIGNED_BYTES.
+        lea rdi, [rip + tpsb_sb];
+        lea rsi, [rip + tpsb_msg];
+        call pdxb_sb_signed_bytes;
+        mov rbx, 1;
+        cmp rax, 696;
+        jne tpsb_fail;
+
+        // C2: clean bit cleared, other flags kept.
+        mov rbx, 2;
+        lea r10, [rip + tpsb_msg];
+        xor rax, rax;
+        mov_d rax, [r10 + 28];
+        cmp rax, 0x12;
+        jne tpsb_fail;
+
+        // C3: mount_gen zeroed.
+        mov rbx, 3;
+        mov rax, [r10 + 112];
+        cmp rax, 0;
+        jne tpsb_fail;
+
+        // C4: first and last qwords copied.
+        mov rbx, 4;
+        mov rax, [r10 + 0];
+        cmp rax, 0x100;
+        jne tpsb_fail;
+        mov rax, [r10 + 688];
+        cmp rax, 0x156;                  // 86 + 0x100
+        jne tpsb_fail;
+
+        // C5: the source superblock is unchanged.
+        mov rbx, 5;
+        lea r10, [rip + tpsb_sb];
+        xor rax, rax;
+        mov_d rax, [r10 + 28];
+        cmp rax, 0x13;
+        jne tpsb_fail;
+        mov rax, [r10 + 112];
+        cmp rax, 7;
+        jne tpsb_fail;
+
+        // C6: pdxb_sb_is_encrypted reads bit 4 of the summary flags, not the kernel's bits 0-2.
+        mov rbx, 6;
+        lea r10, [rip + tpsb_sum];
+        mov rax, 0x07;                   // clean | root | read-only hint
+        mov [r10 + 40], rax;             // SBS_OFF_FLAGS
+        lea rdi, [rip + tpsb_sum];
+        call pdxb_sb_is_encrypted;
+        cmp rax, 0;
+        jne tpsb_fail;
+        lea r10, [rip + tpsb_sum];
+        mov rax, 0x10;                   // PDXB_FLAG_ENCRYPTED
+        mov [r10 + 40], rax;
+        lea rdi, [rip + tpsb_sum];
+        call pdxb_sb_is_encrypted;
+        cmp rax, 1;
+        jne tpsb_fail;
+
+        xor rax, rax;
+        pop rbx;
+        ret;
+
+      tpsb_fail:
+        mov rax, rbx;
+        pop rbx;
+        ret
+      }
+    }
+}

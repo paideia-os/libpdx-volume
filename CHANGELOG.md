@@ -1,5 +1,17 @@
 # libpdx-volume — CHANGELOG
 
+## 1.3.0 (paideia-os#2579, #2581)
+
+### Changed (on-disk)
+
+- `PDXB_FLAG_HAS_QUOTA` is bit 3 (0x08) and `PDXB_FLAG_ENCRYPTED` bit 4 (0x10): bits 0-2 are the kernel's clean-unmount, root and read-only hint, so a root volume read as quota + encrypted. paideia-os `design/filesystem/volume-fs-substrate.md` §2.1 owns the flags word and the extension map.
+- Mount-deps anchors move to +296 / +304; +268 / +276 belong to the block-crypto anchors.
+- `pdxb_sign_superblock` signs `pdxb_sb_signed_bytes`: [0, 696) with the clean-unmount bit and `mount_gen` zeroed, so the kernel's umount write leaves the signature valid.
+
+### Added
+
+- `PdxbSuperblock::pdxb_sb_signed_bytes`, `PDXB_SIGNED_BYTES`; test `test_pdxb_signed_bytes`.
+
 ## 1.2.0 (PFS-03 #2570, PFS-05-IMPL #2730, PFS-14b #2734)
 
 ### Added

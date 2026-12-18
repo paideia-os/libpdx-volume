@@ -7,15 +7,9 @@
 // Wire format (per-volume, in superblock _reserved region)
 // -----------------------------------------------------------------------------
 //
-// Two new u64 slots in the superblock's on-disk `_reserved`:
-//
-//   [+268]  mount_deps_lba:    u64   0 = no deps on this volume
-//   [+276]  mount_deps_bcount: u64   size in 4KiB blocks
-//
-// These live BELOW the M5-002 wrapped-DEK/salt/nonce region ([+192,
-// +268)) so both extensions coexist without overlap. The signed range
-// remains [0, 696), so both regions are covered by the ML-DSA-65
-// signature.
+// Anchors PDXB_D_OFF_MOUNT_DEPS_LBA / _BCOUNT (0 = no deps) in the superblock
+// extension region; paideia-os design/filesystem/volume-fs-substrate.md §2.1
+// owns that map.
 //
 // Dep-list block layout (up to 32 deps per 4KiB block, 128 bytes/dep):
 //
@@ -113,8 +107,8 @@ module MountDeps = structure {
 
   // Superblock offsets for the dep-list anchor (M6-001 additions to
   // the _reserved region below M5-002's wrapped-DEK/salt/nonce).
-  pub let PDXB_D_OFF_MOUNT_DEPS_LBA    : u64 = 268
-  pub let PDXB_D_OFF_MOUNT_DEPS_BCOUNT : u64 = 276
+  pub let PDXB_D_OFF_MOUNT_DEPS_LBA    : u64 = 296
+  pub let PDXB_D_OFF_MOUNT_DEPS_BCOUNT : u64 = 304
 
   // Dep-list block size + per-entry size.
   pub let MOUNT_DEPS_BLOCK_BYTES : u64 = 4096

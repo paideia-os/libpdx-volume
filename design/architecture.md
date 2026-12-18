@@ -795,37 +795,14 @@ u32 lookup table in `.rodata`, seed 0xFFFFFFFF, final XOR with
 has no CRC32C intrinsic in v0.28.0 stdlib (only RFC 1071 IP-checksum
 in `checksum.pdx`).
 
-### 11.3 PDXB v2 wire format — encryption + `_reserved` region reuse (issues #29, #30)
+### 11.3 PDXB v2 wire format — superblock extension anchors
 
-The 536-byte `_reserved` region at superblock offset `[160, 696)` is
-reused for three v1.1.0 extensions, packed contiguously so the signed
-range remains identical:
-
-    [+160, +184)  QUOTA anchor       (M4-001 #27)
-      +160  quota_table_lba     u64  (0 = no quotas)
-      +168  quota_table_bcount  u64
-      +176  quota_flags         u64  bit0 ENFORCE_HARD, bit1 ENFORCE_SOFT
-    [+184, +192)  (unused padding)
-    [+192, +268)  CRYPTO material    (M5-002 #30, v2 only)
-      +192  wrapped_dek         48B  (32 ct + 16 tag)
-      +240  kdf_salt            16B
-      +256  wrap_nonce          12B
-      +268                     (12B unused padding to +280)
-    [+268, +284)  MOUNT DEPS anchor  (M6-001 #31)
-      +268  mount_deps_lba      u64  (0 = no deps)
-      +276  mount_deps_bcount   u64
-    [+284, +696)  (unused reserved)
-
-All three regions fall inside the signed range [0, 696), so tampering
-with any of them fails `pdxb_verify_superblock`'s signature check —
-which is exactly the property that makes this reuse safe without a
-wire-format-version bump for the quota + mount-deps regions.
-
-`PDXB_FLAG_ENCRYPTED` (superblock flags bit 1) gates version = 2. When
-set, the parser accepts version 2; the encoder writes version 2. When
-unset, everything stays at v1. `PDXB_FLAG_HAS_QUOTA` (bit 0) gates the
-quota anchor's use — a v1 image with unused reserved region reads its
-quota anchor as all-zero (no quotas), which is the correct default.
+paideia-os `design/filesystem/volume-fs-substrate.md` §2.1 owns the flags word
+(`PDXB_FLAG_HAS_QUOTA` bit 3, `PDXB_FLAG_ENCRYPTED` bit 4) and the extension map
+at [+160, +312): quota anchor, wrapped DEK / salt / nonce, block-crypto anchors and
+mount-deps anchor. `PDXB_FLAG_ENCRYPTED` gates version 2. The signature covers
+[0, 696) with the clean-unmount bit and `mount_gen` read as zero, since the kernel
+writes both at umount without the signing key.
 
 ### 11.4 Per-block AEAD -- paired-block scheme (M5-002 #30, deferred body)
 

@@ -135,8 +135,10 @@ module PdxbSuperblock = structure {
   // OR version 2 to support both plaintext (v1) and encrypted (v2)
   // images transparently. ---
   pub let PDXB_VERSION_V2      : u64 = 2
-  pub let PDXB_FLAG_HAS_QUOTA  : u64 = 0x01   // superblock flags bit 0 (M4-001)
-  pub let PDXB_FLAG_ENCRYPTED  : u64 = 0x02   // superblock flags bit 1 (M5-002)
+  // Bits 0-2 are the kernel's (clean-unmount, root, read-only hint); paideia-os
+  // design/filesystem/volume-fs-substrate.md §2.1 owns the whole flags word.
+  pub let PDXB_FLAG_HAS_QUOTA  : u64 = 0x08   // superblock flags bit 3
+  pub let PDXB_FLAG_ENCRYPTED  : u64 = 0x10   // superblock flags bit 4
 
   // --- On-disk byte offsets (volume-fs-substrate.md §2.1). All widths
   // in bytes; u32 fields use `mov_d`, u64 fields use plain `mov`. ---
@@ -858,16 +860,15 @@ module PdxbSuperblock = structure {
       }
     }
 
-  // pdxb_sb_is_encrypted(sb_ptr): reads the summary's flags slot
-  // (SBS_OFF_FLAGS = +40) and returns bit 1 (PDXB_FLAG_ENCRYPTED)
-  // as a u64 0/1.
+  // pdxb_sb_is_encrypted(sb_ptr): PDXB_FLAG_ENCRYPTED of the summary's flags slot
+  // (SBS_OFF_FLAGS = +40) as a u64 0/1.
   pub let pdxb_sb_is_encrypted : (u64) -> u64 !{mem} @{} =
     fn (sb_ptr: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "libpdx-volume.M5-002 (#30): decode flags bit 1 (PDXB_FLAG_ENCRYPTED = 0x02). Load summary flags at +40, shift right by 1 then mask with 1 (both small imms, safe under paideia-as's imm-encoding rules). No conditional branch needed; the bit-value IS the boolean return.",
+      justification: "The flag bit is the boolean return.",
       block: {
         mov rax, [rdi + 40];
-        shr rax, 1;
+        shr rax, 4;                     // PDXB_FLAG_ENCRYPTED
         and rax, 1;
         ret;
       }
@@ -924,5 +925,35 @@ module PdxbSuperblock = structure {
       effects: {mem}, capabilities: {},
       justification: "Qword store of meta_block_count.",
       block: { mov [rdi + 284], rsi; xor rax, rax; ret; }
+    }
+
+  // pdxb_sb_signed_bytes(sb_ptr, out_ptr) -> 696: the message the superblock signature covers.
+  // [0, 696) with the clean-unmount bit and mount_gen zeroed: the kernel writes both at umount
+  // without the signing key (paideia-os design/filesystem/volume-fs-substrate.md §2.1).
+  pub let PDXB_SIGNED_BYTES : u64 = 696
+
+  pub let pdxb_sb_signed_bytes : (u64, u64) -> u64 !{mem} @{} =
+    fn (sb_ptr: u64) (out_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "One definition of the signed message, shared by the signer and the future verifier.",
+      block: {
+        xor rcx, rcx;
+      pdxb_sbsb_copy:
+        cmp rcx, 87;                     // PDXB_SIGNED_BYTES / 8
+        jae pdxb_sbsb_mask;
+        mov rax, [rdi + rcx * 8];
+        mov [rsi + rcx * 8], rax;
+        add rcx, 1;
+        jmp pdxb_sbsb_copy;
+      pdxb_sbsb_mask:
+        mov_d rax, [rsi + 28];           // flags
+        shr rax, 1;                      // clean-unmount (bit 0)
+        shl rax, 1;
+        mov_d [rsi + 28], rax;
+        xor rax, rax;
+        mov [rsi + 112], rax;            // mount_gen
+        mov rax, 696;
+        ret;
+      }
     }
 }
