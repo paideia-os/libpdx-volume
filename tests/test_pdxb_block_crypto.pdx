@@ -1034,6 +1034,25 @@ module TestPdxbBlockCrypto = structure {
         cmp rax, 0x77;
         jne tpbc_se_fail;
 
+        mov r12, 9;                      // C9: a FREE record is refused before the syscall; frame zeroed
+        lea r10, [rip + tpbc_rec1];
+        mov rax, 1;
+        mov_b [r10 + 28], rax;
+        lea rdi, [rip + tpbc_frame];
+        mov rsi, 4;
+        mov rdx, 5;
+        lea rcx, [rip + tpbc_rec1];
+        call pdxb_block_decrypt_sealed;
+        cmp rax, 0x0904;
+        jne tpbc_se_fail;
+        mov rax, [rip + _lpv_crypto_syscall_mock_mode];
+        cmp rax, 0x77;
+        jne tpbc_se_fail;
+        lea rdi, [rip + tpbc_frame];
+        call tpbc_nonzero;
+        cmp rax, 0;
+        jne tpbc_se_fail;
+
         xor r12, r12;
       tpbc_se_fail:
         call pdxb_crypto_init;
