@@ -1,0 +1,54 @@
+// pdxb_sign_superblock signs the masked copy, not the live superblock: after the call the
+// staged message has the clean bit and mount_gen zeroed. Returns 0, or the failing case.
+
+module TestPdxbSignMasks = structure {
+
+  pub let mut tpsm_sb   : [u64; 87] = uninit @align(8)
+  pub let mut tpsm_seed : [u64; 4]  = uninit @align(8)
+  pub let mut tpsm_sig  : [u8; 3400] = uninit @align(8)
+
+  pub let test_pdxb_sign_masks_run : () -> u64 !{mem, crypto} @{paideia.crypto} =
+    fn () -> unsafe {
+      effects: {mem, crypto}, capabilities: {paideia.crypto},
+      justification: "Whatever the signer returns, the message it was handed is what _pdxb_sign_msg holds.",
+      block: {
+        push rbx;
+        lea r10, [rip + tpsm_sb];
+        mov rax, 0x13;                   // clean | root | encrypted
+        mov_d [r10 + 28], rax;
+        mov rax, 9;
+        mov [r10 + 112], rax;            // mount_gen
+
+        lea rdi, [rip + tpsm_sb];
+        lea rsi, [rip + tpsm_seed];
+        lea rdx, [rip + tpsm_sig];
+        mov rcx, 3400;
+        call pdxb_sign_superblock;
+
+        mov rbx, 1;
+        lea r10, [rip + _pdxb_sign_msg];
+        xor rax, rax;
+        mov_d rax, [r10 + 28];
+        cmp rax, 0x12;                   // clean bit masked, the rest kept
+        jne tpsm_fail;
+        mov rbx, 2;
+        mov rax, [r10 + 112];
+        cmp rax, 0;
+        jne tpsm_fail;
+        mov rbx, 3;
+        lea r10, [rip + tpsm_sb];
+        xor rax, rax;
+        mov_d rax, [r10 + 28];
+        cmp rax, 0x13;                   // the live superblock is untouched
+        jne tpsm_fail;
+
+        xor rax, rax;
+        pop rbx;
+        ret;
+      tpsm_fail:
+        mov rax, rbx;
+        pop rbx;
+        ret
+      }
+    }
+}

@@ -389,7 +389,7 @@ module PdxbSign = structure {
   // (caller-save, clobbered by the call) are used freely as scratch
   // before the call and never read after it.
   // ==========================================================================
-  let mut _pdxb_sign_msg : [u64; 87] = uninit @align(8)
+  pub let mut _pdxb_sign_msg : [u64; 87] = uninit @align(8)
 
   pub let pdxb_sign_superblock : (u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
     fn (sb_ptr: u64) (seed_ptr: u64) (out_sig_ptr: u64) (out_sig_len: u64) -> unsafe {

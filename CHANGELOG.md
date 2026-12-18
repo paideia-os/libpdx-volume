@@ -10,7 +10,7 @@
 
 ### Added
 
-- `PdxbSuperblock::pdxb_sb_signed_bytes`, `PDXB_SIGNED_BYTES`; test `test_pdxb_signed_bytes`.
+- `PdxbSuperblock::pdxb_sb_signed_bytes`, `PDXB_SIGNED_BYTES`; tests `test_pdxb_signed_bytes`, `test_pdxb_sign_masks` (`_pdxb_sign_msg` is pub for it).
 
 ## 1.2.0 (PFS-03 #2570, PFS-05-IMPL #2730, PFS-14b #2734)
 

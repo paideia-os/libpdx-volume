@@ -131,7 +131,7 @@ module PdxbSuperblock = structure {
   // --- v2 wire-format additions (libpdx-volume.M5-002 #30). See the
   // "PDXB v2 encryption" section below the summary layout for the full
   // rationale. `PDXB_VERSION_V2` is written iff PDXB_FLAG_ENCRYPTED
-  // (superblock flags bit 1) is set; the parser now accepts version 1
+  // (superblock flags bit 4) is set; the parser now accepts version 1
   // OR version 2 to support both plaintext (v1) and encrypted (v2)
   // images transparently. ---
   pub let PDXB_VERSION_V2      : u64 = 2

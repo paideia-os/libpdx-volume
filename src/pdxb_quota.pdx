@@ -16,7 +16,7 @@
 //   [+168]  quota_table_bcount:  u64   size in 4KiB blocks
 //   [+176]  quota_flags:         u64   bit0=ENFORCE_HARD, bit1=ENFORCE_SOFT
 //
-// PDXB_FLAG_HAS_QUOTA (bit 0 of the superblock's own `flags` word) is
+// PDXB_FLAG_HAS_QUOTA (bit 3 of the superblock flags word) is
 // declared here for downstream mkfs.pdxfs / mount.pdxfs; see
 // src/pdxb_superblock.pdx for the flag value.
 //
