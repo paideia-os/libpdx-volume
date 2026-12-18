@@ -5,11 +5,12 @@
 // (superblock) and, ahead of a real consumer, the inode-tail shape a
 // future fsck.pdxfs will use.
 //
-// Three public entry points:
+// Public entry points:
 //
 //   pdxb_sign_superblock(sb_ptr, seed_ptr, out_sig_ptr, out_sig_len) -> u64
 //   pdxb_sign_inode_tail(inode_ptr, tail_offset, tail_len, seed_ptr, out_sig_ptr) -> u64
-//   pdxb_verify_inode_tail(inode_ptr, tail_offset, tail_len, sig_ptr, sig_len, pub_key_slot) -> u64
+//   pdxb_verify_inode_tail(inode_ptr, tail_offset, tail_len, sig_ptr, sig_len, pubkey_ptr) -> u64
+//   pdxb_verify_superblock(sb_ptr, sig_ptr, sig_len, pubkey_ptr) -> u64
 //
 // Both sign entry points return one of THREE distinct sentinels on
 // failure:
@@ -196,30 +197,13 @@
 // is a real API-shape decision, not a bug fix.
 //
 // ================================================================
-// `mldsa65_verify` -- does not exist; `pdxb_verify_inode_tail` is a
-// STUB
+// Verify
 // ================================================================
 //
-// A repo-wide grep for `mldsa65_verify` / `MlDsa65Verify` / a `verify`
-// method on the `MlDsa65` trait across both `paideia-os` and its
-// `tools/paideia-as` submodule (v0.24.0) found nothing: `mldsa.pdx`
-// declares `sign` only, and `paideia-pq-sign::ffi` exports only
-// `mldsa65_sign_runtime_entry`. `pdxb_verify_inode_tail` is therefore a
-// scaffold STUB per this file's own M1-stub precedent elsewhere in this
-// library (vol_kind_mint, the M1 forms of pdxb_parse/encode_superblock):
-// it dereferences NONE of its arguments and always returns
-// `PDXB_VER_ERR_NOT_IMPLEMENTED` (a nonzero sentinel) rather than ever
-// claiming a signature is valid it cannot actually check -- fail-closed,
-// not fail-open. Once a `verify` method lands on the `MlDsa65` trait
-// (or a sibling trait), this function's real body will mirror
-// `pdxb_sign_inode_tail`'s shape: marshal `(sig_ptr, msg_ptr, msg_len,
-// pub_key_bytes_ptr)` or similar into the new intrinsic's registers and
-// forward its return code. Unlike the two sign helpers, `pub_key_slot`
-// here is NOT a naming mismatch the way `sig_key_slot` was for signing
-// -- `KIND_SIG_KEY`'s landed shape genuinely IS a public-key handle, so
-// a future real body could plausibly resolve it once this library (or
-// its caller) is willing to add a cap-invoke call; that is a separate
-// decision from today's stub, which resolves nothing.
+// pdxb_verify_superblock / pdxb_verify_inode_tail reach MlDsa65::verify
+// (design/pdxfs/mldsa65-verify-intrinsic.md) and return 0 or an
+// LPV_E_VER_* code. The satellite runtime's thunk has no verifier and
+// answers -6, which maps to LPV_E_VER_NOT_IMPLEMENTED: fail closed.
 //
 // ================================================================
 // `pdxb_sign_inode_tail` -- no `out_sig_len` gate (matches the issue's
@@ -253,9 +237,7 @@
 //   - No `test` instruction; every check is `cmp`.
 //   - Every function below keeps its normal call-frame discipline.
 //   - Label prefixes: `pdxb_sign_ss_` (sign superblock),
-//     `pdxb_sign_it_` (sign inode tail). `pdxb_verify_inode_tail` has
-//     no internal branches at this stub landing, so it carries no
-//     labels; a real body will use `pdxb_ver_it_`.
+//     `pdxb_sign_it_` (sign inode tail), `pdxb_vrc_` / `pdxb_su_` (verify).
 //
 // Upstream: design/tooling/volume-tooling-ux.md §9.4 (libpdx-volume#7,
 // #8); design/filesystem/volume-fs-substrate.md §2.1, §6.4 (paideia-os);
@@ -283,7 +265,6 @@ module PdxbSign = structure {
   // every other module in this library uses (PDXB_ENC_ERR_BUF_TOO_SHORT,
   // LPV_STUB_NOT_IMPLEMENTED). ---
   pub let PDXB_SIGN_ERR              : u64 = 0xFFFFFFFFFFFFFFFF
-  pub let PDXB_VER_ERR_NOT_IMPLEMENTED : u64 = 0xFFFFFFFFFFFFFFFF
 
   // --- Distinct fail-closed-signer sentinel (satellite-runtime-shim
   // §3.2 + Step 6; R91-XREPO.M1 Phase D). ---
@@ -334,6 +315,8 @@ module PdxbSign = structure {
   // ==========================================================================
   trait MlDsa65 {
     fn sign(seed_ptr: u64, msg_ptr: u64, msg_len: u64, sig_out_ptr: u64)
+      -> i64 !{crypto, mem} @{paideia.crypto};
+    fn verify(msg_ptr: u64, msg_len: u64, sig_ptr: u64, sig_len: u64, pubkey_ptr: u64, pubkey_len: u64)
       -> i64 !{crypto, mem} @{paideia.crypto};
   }
 
@@ -503,64 +486,130 @@ module PdxbSign = structure {
       }
     }
 
-  // ==========================================================================
-  // pdxb_verify_inode_tail(inode_ptr, tail_offset, tail_len, sig_ptr, sig_len, pub_key_slot) -> u64
-  //
-  // STUB -- see module header "mldsa65_verify -- does not exist" section.
-  // No `MlDsa65::verify` (or any verify) intrinsic exists in paideia-as
-  // v0.24.0 (repo-wide grep for mldsa65_verify / MlDsa65Verify came back
-  // empty). Dereferences NONE of its six arguments; always returns
-  // PDXB_VER_ERR_NOT_IMPLEMENTED (nonzero -- fail-closed, never claims a
-  // signature is valid it cannot check). No labels at this stub landing.
-  // ==========================================================================
-  pub let pdxb_verify_inode_tail : (u64, u64, u64, u64, u64, u64) -> u64 !{} @{} =
-    fn (inode_ptr: u64) (tail_offset: u64) (tail_len: u64) (sig_ptr: u64) (sig_len: u64) (pub_key_slot: u64) -> unsafe {
+  pub let MLDSA65_PK_LEN : u64 = 1952
+
+  pub let pdxb_verify_mldsa65_raw : (u64, u64, u64, u64, u64, u64) -> i64 !{crypto, mem} @{paideia.crypto} =
+    fn (msg_ptr: u64, msg_len: u64, sig_ptr: u64, sig_len: u64, pubkey_ptr: u64, pubkey_len: u64) ->
+      MlDsa65::verify(msg_ptr, msg_len, sig_ptr, sig_len, pubkey_ptr, pubkey_len)
+
+  // pdxb_verify_rc(rc) -> 0 | LPV_E_VER_*: the thunk's i64 code in this library's verify band.
+  // A build without a verifier (-6) reads as LPV_E_VER_NOT_IMPLEMENTED, never as success.
+  pub let pdxb_verify_rc : (u64) -> u64 !{} @{} =
+    fn (rc: u64) -> unsafe {
       effects: {}, capabilities: {},
-      justification: "libpdx-volume.M3-002 (#8): pdxb_verify_inode_tail STUB. No mldsa65_verify intrinsic exists in paideia-as v0.24.0 (repo-wide grep empty) -- see module header. Dereferences none of its six args; unconditionally returns PDXB_VER_ERR_NOT_IMPLEMENTED (0xFFFFFFFFFFFFFFFF), a nonzero sentinel so a caller checking 'return == 0 means valid' never mistakes this stub for a real pass. No labels; single-path body.",
+      justification: "One mapping for both verify entry points; unknown codes fail closed.",
       block: {
-        mov rax, 0xFFFFFFFFFFFFFFFF;     // PDXB_VER_ERR_NOT_IMPLEMENTED
+        cmp rdi, 0;
+        je  pdxb_vrc_ok;
+        mov r10, 0xFFFFFFFFFFFFFFFD;     // -3 authentication
+        cmp rdi, r10;
+        je  pdxb_vrc_tampered;
+        mov r10, 0xFFFFFFFFFFFFFFFE;     // -2 length
+        cmp rdi, r10;
+        je  pdxb_vrc_length;
+        mov r10, 0xFFFFFFFFFFFFFFFF;     // -1 NULL pointer
+        cmp rdi, r10;
+        je  pdxb_vrc_param;
+        mov rax, 0x0601;                 // LPV_E_VER_NOT_IMPLEMENTED
+        ret;
+      pdxb_vrc_ok:
+        xor eax, eax;
+        ret;
+      pdxb_vrc_tampered:
+        mov rax, 0x0602;                 // LPV_E_VER_TAMPERED
+        ret;
+      pdxb_vrc_length:
+        mov rax, 0x0604;                 // LPV_E_VER_LENGTH
+        ret;
+      pdxb_vrc_param:
+        mov rax, 0x0603;                 // LPV_E_VER_NO_PUBKEY
         ret;
       }
     }
 
-  // ==========================================================================
-  // pdxb_verify_superblock(sb_ptr, sig_ptr, sig_len, pub_key_slot) -> u64
-  //
-  // libpdx-volume.M1-001 (#16). Symmetric counterpart to
-  // pdxb_sign_superblock: verifies an ML-DSA-65 signature over
-  // sb_ptr[0, PDXB_SIGN_MSG_LEN=696) against a pub_key_slot resolved
-  // by (or provided to) the caller.
-  //
-  // STUB at this landing -- fail-closed, matches pdxb_verify_inode_tail's
-  // discipline above and for the same reason: no mldsa65_verify
-  // intrinsic exists on the MlDsa65 trait in paideia-as v0.28.0
-  // (grepped tools/paideia-as/crates/paideia-stdlib/pdx/mldsa.pdx; only
-  // `sign` is declared). Dereferences NONE of its four arguments.
-  // Always returns PDXB_VER_ERR_NOT_IMPLEMENTED (0xFFFFFFFFFFFFFFFF).
-  //
-  // The stub deliberately exists so downstream mount.pdxfs / fsck.pdxfs
-  // can code against the final signature today and get a fail-closed
-  // (never fail-open) result until the real body lands. Once
-  // mldsa65_verify arrives on the MlDsa65 trait, this becomes a
-  // straight port of pdxb_verify_inode_tail's real-body pattern:
-  // marshal (sig_ptr, sig_len, msg_ptr=sb_ptr, msg_len=696,
-  // pub_key_bytes_ptr) into the new intrinsic's registers and forward
-  // its return code. `pub_key_slot` becomes cap-invoke-resolvable at
-  // that point since KIND_SIG_KEY's landed shape is exactly the
-  // public-key handle a verify path needs (design/architecture.md §8.4).
-  //
-  // Follow-up filed as paideia-os/paideia-as issue for the missing
-  // mldsa65_verify intrinsic (tracked at the paideia-as-encoder issue
-  // list; the M3-002 landing already documents the gap, and this M1-001
-  // scaffold extends it to the superblock path).
-  // ==========================================================================
-  pub let pdxb_verify_superblock : (u64, u64, u64, u64) -> u64 !{} @{} =
-    fn (sb_ptr: u64) (sig_ptr: u64) (sig_len: u64) (pub_key_slot: u64) -> unsafe {
-      effects: {}, capabilities: {},
-      justification: "libpdx-volume.M1-001 (#16): pdxb_verify_superblock STUB. No mldsa65_verify intrinsic exists on the MlDsa65 trait in paideia-as v0.28.0 (grepped tools/paideia-as/crates/paideia-stdlib/pdx/mldsa.pdx -- only `sign` is declared) -- see module header 'mldsa65_verify -- does not exist' section (already documented at M3-002 landing for pdxb_verify_inode_tail). Dereferences NONE of its four arguments (sb_ptr, sig_ptr, sig_len, pub_key_slot); unconditionally returns PDXB_VER_ERR_NOT_IMPLEMENTED (0xFFFFFFFFFFFFFFFF, a nonzero sentinel via MOVABS since the value exceeds the 32-bit imm bound) so a caller checking `return == 0 means valid` never mistakes the stub for a real pass -- fail-closed by construction, matching pdxb_verify_inode_tail's discipline. No labels; single-path body. Real body will land once mldsa65_verify exists as a straight port of pdxb_verify_inode_tail's shape.",
+  // pdxb_verify_inode_tail(inode_ptr, tail_offset, tail_len, sig_ptr, sig_len, pubkey_ptr) -> 0 | LPV_E_VER_*
+  //   pubkey_ptr: MLDSA65_PK_LEN bytes. The message is the tail as is.
+  pub let pdxb_verify_inode_tail : (u64, u64, u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (inode_ptr: u64) (tail_offset: u64) (tail_len: u64) (sig_ptr: u64) (sig_len: u64) (pubkey_ptr: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Symmetric to pdxb_sign_inode_tail: same message span, so whatever it signed verifies here.",
       block: {
-        mov rax, 0xFFFFFFFFFFFFFFFF;     // PDXB_VER_ERR_NOT_IMPLEMENTED
+        mov r10, rdi;
+        add r10, rsi;                    // msg_ptr
+        mov rdi, r10;
+        mov rsi, rdx;                    // msg_len
+        mov rdx, rcx;                    // sig_ptr
+        mov rcx, r8;                     // sig_len
+        mov r8, r9;                      // pubkey_ptr
+        mov r9, 1952;                    // MLDSA65_PK_LEN
+        sub rsp, 8;
+        call pdxb_verify_mldsa65_raw;
+        mov rdi, rax;
+        call pdxb_verify_rc;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let mut _pdxb_verify_msg : [u64; 87] = uninit @align(8)
+
+  // pdxb_verify_superblock(sb_ptr, sig_ptr, sig_len, pubkey_ptr) -> 0 | LPV_E_VER_*
+  //   Verifies pdxb_sb_signed_bytes(sb_ptr), the message pdxb_sign_superblock signs, so the
+  //   clean bit and mount_gen may change after signing. The kernel's sb_sig_check is the same check.
+  pub let pdxb_verify_superblock : (u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (sb_ptr: u64) (sig_ptr: u64) (sig_len: u64) (pubkey_ptr: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Verifying the unmasked bytes would reject every volume the kernel has unmounted since signing.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, rsi;                    // sig_ptr
+        mov r12, rdx;                    // sig_len
+        mov r13, rcx;                    // pubkey_ptr
+        lea rsi, [rip + _pdxb_verify_msg];
+        call pdxb_sb_signed_bytes;       // rdi = sb_ptr
+
+        lea rdi, [rip + _pdxb_verify_msg];
+        mov rsi, 696;                    // PDXB_SIGN_MSG_LEN
+        mov rdx, rbx;
+        mov rcx, r12;
+        mov r8, r13;
+        mov r9, 1952;                    // MLDSA65_PK_LEN
+        call pdxb_verify_mldsa65_raw;
+        mov rdi, rax;
+        call pdxb_verify_rc;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // pdxb_sb_is_unsigned(sb_ptr) -> 1 if the whole signature area [696, 4096) is zero, else 0.
+  // Whether an unsigned volume may mount is the kernel's policy (volume-fs-substrate.md §2.1).
+  pub let pdxb_sb_is_unsigned : (u64) -> u64 !{mem} @{} =
+    fn (sb_ptr: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "An all-zero area is how mkfs marks no signature; one non-zero byte means a signature to verify.",
+      block: {
+        xor rax, rax;
+        mov rcx, 87;
+      pdxb_su_scan:
+        cmp rcx, 512;
+        jae pdxb_su_done;
+        mov r10, [rdi + rcx * 8];
+        or  rax, r10;
+        add rcx, 1;
+        jmp pdxb_su_scan;
+      pdxb_su_done:
+        cmp rax, 0;
+        jne pdxb_su_signed;
+        mov rax, 1;
         ret;
+      pdxb_su_signed:
+        xor eax, eax;
+        ret
       }
     }
 

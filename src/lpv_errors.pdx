@@ -111,7 +111,8 @@ module LpvErrors = structure {
   // Verify (band 0x0600)
   pub let LPV_E_VER_NOT_IMPLEMENTED : u64 = 0x0601
   pub let LPV_E_VER_TAMPERED        : u64 = 0x0602
-  pub let LPV_E_VER_NO_PUBKEY       : u64 = 0x0603
+  pub let LPV_E_VER_NO_PUBKEY       : u64 = 0x0603   // also a NULL sig_ptr
+  pub let LPV_E_VER_LENGTH          : u64 = 0x0604   // sig or key length is not ML-DSA-65's
 
   // Snapshots (band 0x0700)
   pub let LPV_E_SNAP_NOT_IMPLEMENTED : u64 = 0x0701

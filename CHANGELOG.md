@@ -1,5 +1,18 @@
 # libpdx-volume — CHANGELOG
 
+## 1.4.0 (paideia-os#2750)
+
+### Changed
+
+- `pdxb_verify_superblock` and `pdxb_verify_inode_tail` verify through `MlDsa65::verify`. The last argument is now a public-key pointer, not a slot. They return 0 or `LPV_E_VER_*`. A build whose runtime has no verifier gets `LPV_E_VER_NOT_IMPLEMENTED`.
+- `pdxb_verify_superblock` verifies `pdxb_sb_signed_bytes`, the message `pdxb_sign_superblock` signs.
+- `PDXB_VER_ERR_NOT_IMPLEMENTED` (all ones) is retired.
+
+### Added
+
+- `pdxb_verify_rc`, `pdxb_sb_is_unsigned`, `MLDSA65_PK_LEN`, `LPV_E_VER_LENGTH` (0x0604).
+- paideia-os `tools/l2/tests/pdxb_signature.rs` signs with this library and checks that this library and the kernel verifier agree.
+
 ## 1.3.0 (paideia-os#2579, #2581)
 
 ### Changed (on-disk)

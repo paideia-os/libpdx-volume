@@ -491,3 +491,7 @@ internal shape.
 - PFS-05-IMPL/PFS-14b (#2730, #2734): `pdxb_block_meta` codec, superblock anchors at +268/+276/+284, band 0x0C00 `LPV_BMETA_*` (see `design/pdxfs/block-meta-record-codec.md`).
 - Not done: WAL enlistment (PFS-11), QEMU round trip (needs a mkfs `--size`), `doc/libpdx-volume.pdxdoc`.
 - `mov_b` does not zero-extend: every byte load whose full register is read needs `xor reg, reg` first.
+
+## v1.4.0
+
+- paideia-os#2750: real `pdxb_verify_superblock` / `pdxb_verify_inode_tail` (key pointer, `LPV_E_VER_*`), `pdxb_sb_is_unsigned`. Fails closed until the satellite runtime carries an ML-DSA verifier.

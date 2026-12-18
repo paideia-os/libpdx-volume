@@ -94,8 +94,7 @@
 # pdxb_sign_inode_tail (#8) have real bodies calling the paideia-as
 # MlDsa65::sign intrinsic (src/pdxb_sign.pdx, new file). Both take a raw
 # seed_ptr rather than a sig_key_slot cap -- see the KIND_SIG_KEY entry
-# above. pdxb_verify_inode_tail (#8's verify half) is a STUB: no
-# mldsa65_verify intrinsic exists in paideia-as v0.24.0.
+# above. The verify half is real since v1.4.0.
 #
 # ============================================================================
 # v1.1.0 additions (issues #16..#31, landed at M6..M11)
@@ -146,3 +145,4 @@
 # in this landing.
 
 # v1.2.0: pdxb_block_meta, the pdxb_sb_{get,set}_{epoch_counter,meta_region_lba_start,meta_block_count} accessors, mount_table_find_by_path, mount_table_normalise_path and the path-hash accessors need no capability. Error band 0x0C00 (LPV_BMETA_*) is declared in lpv_errors.pdx.
+# v1.4.0: pdxb_verify_superblock / pdxb_verify_inode_tail take {crypto, mem} @{paideia.crypto}; pdxb_sb_is_unsigned and pdxb_verify_rc need no capability.

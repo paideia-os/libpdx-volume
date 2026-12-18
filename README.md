@@ -31,9 +31,8 @@ Concretely, this library:
 - Parses the `KIND_PDXFS_MOUNT_TABLE` capability row
   (`mount_table_row_parse`) and walks the live `_mount_table[]` array
   it points at (`mount_table_snapshot`).
-- Signs (and, once a verify intrinsic lands, will verify) an inode-tail
-  byte range for a future `fsck.pdxfs` (`pdxb_sign_inode_tail`,
-  `pdxb_verify_inode_tail`, M3).
+- Signs and verifies the superblock and inode-tail byte ranges
+  (`pdxb_sign_*`, `pdxb_verify_*`).
 
 ## Status
 
@@ -60,7 +59,8 @@ ML-DSA-65 signing helpers, three test drivers, and a release manifest
 | `MountTableSnapshot::mount_table_snapshot` | `(row_ptr: u64, out_ptr: u64, out_cap: u64, out_count_ptr: u64) -> u64` | **real** — walks the live `_mount_table[]` array the singleton row points at, decoding up to `out_cap` `MountTableEntry` slots and writing the count written to `*out_count_ptr`; returns `LPV_MTS_OK` (0), `LPV_MTS_ERR_BAD_MAGIC` (1), or `LPV_MTS_ERR_ROW_DEAD` (2) |
 | `PdxbSign::pdxb_sign_superblock` | `(sb_ptr: u64, seed_ptr: u64, out_sig_ptr: u64, out_sig_len: u64) -> u64` | **real** — signs `sb_ptr[0, 696)` via `MlDsa65::sign` and writes the 3309-byte result to `out_sig_ptr` (pass `sb_ptr + 696` to sign in place); returns `3309` or `PDXB_SIGN_ERR` |
 | `PdxbSign::pdxb_sign_inode_tail` | `(inode_ptr: u64, tail_offset: u64, tail_len: u64, seed_ptr: u64, out_sig_ptr: u64) -> u64` | **real** — same signing path over `inode_ptr[tail_offset, tail_offset+tail_len)`; deferred consumer (`fsck.pdxfs` does not exist yet) |
-| `PdxbSign::pdxb_verify_inode_tail` | `(inode_ptr: u64, tail_offset: u64, tail_len: u64, sig_ptr: u64, sig_len: u64, pub_key_slot: u64) -> u64` | **stub** — no `mldsa65_verify` intrinsic exists in paideia-as v0.24.0; dereferences nothing, always returns `PDXB_VER_ERR_NOT_IMPLEMENTED` |
+| `PdxbSign::pdxb_verify_inode_tail` | `(inode_ptr: u64, tail_offset: u64, tail_len: u64, sig_ptr: u64, sig_len: u64, pubkey_ptr: u64) -> u64` | **real** — `MlDsa65::verify` over the tail; 0 or `LPV_E_VER_*` |
+| `PdxbSign::pdxb_verify_superblock` | `(sb_ptr: u64, sig_ptr: u64, sig_len: u64, pubkey_ptr: u64) -> u64` | **real** — verifies `pdxb_sb_signed_bytes(sb_ptr)`; 0 or `LPV_E_VER_*` |
 
 paideia-as functions return a single `u64` register, so every "returns
 a struct" shape in the upstream design doc becomes an out-pointer +
