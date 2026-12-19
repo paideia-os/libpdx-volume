@@ -127,6 +127,7 @@ module KeydWire = structure {
         jmp lpv_krp_done;
 
       lpv_krp_empty:
+        // Once pipe reads block (paideia-os design/kernel/pipe.md), 0 means EOF and this yield-retry is no longer needed.
         cmp r13, 0;
         jne lpv_krp_done;                // EOF after data
         add r15, 1;
