@@ -6,6 +6,7 @@
 - `src/keyd_wire.pdx`: the volume-key service's wire constants (`LPV_KEYD_*`) and `lpv_keyd_call`, the client round trip mount.pdxfs and mkfs.pdxfs share (paideia-os `design/pdxfs/keyd-protocol.md`).
 - `tests/test_pdxb_kek_arena.pdx`: same inputs give the same KEK, the arena is left zero, and the wrap/unwrap round trip holds.
 - `lpv_keyd_read_passphrase`: the fd's first line without its newline, read to a newline, EOF or `LPV_KEYD_PASS_MAX`; the passphrase both tools send (`tests/test_keyd_wire.pdx`).
+- Fixes from the first keyd smoke: four-argument IPC syscalls go through `lpv_sys4`, which puts the fourth argument in r10 (SYSCALL overwrites rcx); an empty read before any data yields and retries (`LPV_KEYD_READ_YIELDS`), because the shell's pipes do not block. `lpv_keyd_report` prints the failing stage (`read`, `send`, `recv`, `status`) and the raw value.
 
 ## 1.5.1 (paideia-as v0.43.4)
 

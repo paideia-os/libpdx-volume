@@ -1,5 +1,6 @@
-// lpv_keyd_read_passphrase: a file's first line without its newline, the rest of the read wiped;
-// an unreadable fd is length 0. Returns 0 or the failing step.
+// keyd_wire on the host (Linux open flags and syscall numbers): lpv_sys4 delivers a fourth syscall argument (pread64's offset); the
+// passphrase reader keeps a file's first line, takes EOF after data, and reports an empty file as a
+// read failure; lpv_keyd_report prints the stage and rc. Each test returns 0 or the failing step.
 
 module TestKeydWire = structure {
 
@@ -17,7 +18,7 @@ module TestKeydWire = structure {
         push r13;
         mov rbx, 1;
         lea rdi, [rip + tkw_path];
-        mov rsi, 0xC1;                   // O_CREAT | O_WRONLY | O_TRUNC
+        mov rsi, 0x241;                  // Linux O_CREAT | O_WRONLY | O_TRUNC
         mov rdx, 0x1A4;
         mov rax, 2;                      // sys_open
         syscall;
@@ -86,6 +87,253 @@ module TestKeydWire = structure {
         ret;
       tkw_fail:
         mov rax, rbx;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  pub let tkw_file2 : [u8; 26] = "/tmp/lpv-keyd-wire-t2.txt\0"
+  pub let tkw_abc   : [u8; 9]  = "abcdefgh\0"
+  pub let tkw_pfx   : [u8; 2]  = "x\0"
+  // "x: stage=send rc=0xfffffffffffffff2\n"
+  pub let tkw_want  : [u8; 37] = "x: stage=send rc=0xfffffffffffffff2\n\0"
+  pub let mut tkw_buf : [u8; 64] = uninit @align(8)
+
+  // tkw_put(len): /tmp/lpv-keyd-wire-t2.txt holds the first len bytes of tkw_abc; returns 0 or 1.
+  pub let tkw_put : (u64) -> u64 !{mem, sysreg} @{fs} =
+    fn (len: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs},
+      justification: "Create, write and close; r12 keeps len and rbx the fd across the syscalls.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov r12, rdi;
+        lea rdi, [rip + tkw_file2];
+        mov rsi, 0x241;                  // Linux O_CREAT | O_WRONLY | O_TRUNC
+        mov rdx, 0x1A4;
+        mov rax, 2;
+        syscall;
+        cmp rax, 0;
+        jl tkw_put_fail;
+        mov rbx, rax;
+        mov rdi, rbx;
+        lea rsi, [rip + tkw_abc];
+        mov rdx, r12;
+        mov rax, 1;
+        syscall;
+        mov rdi, rbx;
+        mov rax, 3;
+        syscall;
+        xor rax, rax;
+        jmp tkw_put_out;
+      tkw_put_fail:
+        mov rax, 1;
+      tkw_put_out:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // tkw_open(flags) -> fd or a negative errno, on /tmp/lpv-keyd-wire-t2.txt.
+  pub let tkw_open : (u64) -> u64 !{mem, sysreg} @{fs} =
+    fn (flags: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs},
+      justification: "One open of the scratch file.",
+      block: {
+        mov rsi, rdi;
+        lea rdi, [rip + tkw_file2];
+        mov rdx, 0x1A4;
+        mov rax, 2;
+        syscall;
+        ret
+      }
+    }
+
+  pub let test_keyd_sys4_fourth_arg : () -> u64 !{mem, sysreg} @{fs} =
+    fn () -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs},
+      justification: "pread64's offset is its fourth argument, so the bytes read show whether it reached the kernel.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, 1;
+        mov rdi, 8;
+        call tkw_put;
+        cmp rax, 0;
+        jne tkw_s4_fail;
+        xor rdi, rdi;                    // O_RDONLY
+        call tkw_open;
+        cmp rax, 0;
+        jl tkw_s4_fail;
+        mov r12, rax;
+        mov rbx, 2;
+        mov rdi, 17;                     // Linux pread64
+        mov rsi, r12;
+        lea rdx, [rip + tkw_buf];
+        mov rcx, 2;
+        mov r8, 4;                       // offset
+        call lpv_sys4;
+        mov r13, rax;
+        mov rdi, r12;
+        mov rax, 3;
+        syscall;
+        lea rdi, [rip + tkw_file2];
+        mov rax, 87;                     // sys_unlink
+        syscall;
+        cmp r13, 2;
+        jne tkw_s4_fail;
+        lea r10, [rip + tkw_buf];
+        xor rax, rax;
+        mov_b rax, [r10 + 0];
+        cmp rax, 0x65;                   // 'e'
+        jne tkw_s4_fail;
+        xor rax, rax;
+        mov_b rax, [r10 + 1];
+        cmp rax, 0x66;                   // 'f'
+        jne tkw_s4_fail;
+        xor rax, rax;
+        jmp tkw_s4_out;
+      tkw_s4_fail:
+        mov rax, rbx;
+      tkw_s4_out:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  pub let test_keyd_read_eof_and_empty : () -> u64 !{mem, sysreg} @{fs} =
+    fn () -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs},
+      justification: "Three bytes without a newline are the passphrase at EOF; an empty file waits out LPV_KEYD_READ_YIELDS and fails at the read stage with rc 0.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, 1;
+        mov rdi, 3;                      // "abc", no newline
+        call tkw_put;
+        cmp rax, 0;
+        jne tkw_re_fail;
+        xor rdi, rdi;
+        call tkw_open;
+        cmp rax, 0;
+        jl tkw_re_fail;
+        mov r12, rax;
+        mov rdi, r12;
+        lea rsi, [rip + tkw_req];
+        call lpv_keyd_read_passphrase;
+        mov r13, rax;
+        mov rdi, r12;
+        mov rax, 3;
+        syscall;
+        cmp r13, 3;
+        jne tkw_re_fail;
+
+        mov rbx, 2;
+        xor rdi, rdi;                    // empty file
+        call tkw_put;
+        cmp rax, 0;
+        jne tkw_re_fail;
+        xor rdi, rdi;
+        call tkw_open;
+        cmp rax, 0;
+        jl tkw_re_fail;
+        mov r12, rax;
+        mov rdi, r12;
+        lea rsi, [rip + tkw_req];
+        call lpv_keyd_read_passphrase;
+        mov r13, rax;
+        mov rdi, r12;
+        mov rax, 3;
+        syscall;
+        lea rdi, [rip + tkw_file2];
+        mov rax, 87;                     // sys_unlink
+        syscall;
+        cmp r13, 0;
+        jne tkw_re_fail;
+        mov rax, [rip + _lpv_keyd_stage];
+        cmp rax, 1;                      // LPV_KEYD_STAGE_READ
+        jne tkw_re_fail;
+        mov rax, [rip + _lpv_keyd_rc];
+        cmp rax, 0;
+        jne tkw_re_fail;
+        xor rax, rax;
+        jmp tkw_re_out;
+      tkw_re_fail:
+        mov rax, rbx;
+      tkw_re_out:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  pub let test_keyd_report_line : () -> u64 !{mem, sysreg} @{fs} =
+    fn () -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs},
+      justification: "Reports a send failure of -14 into a file and compares the line byte for byte.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, 1;
+        mov rax, 2;                      // LPV_KEYD_STAGE_SEND
+        mov [rip + _lpv_keyd_stage], rax;
+        mov rax, 0xFFFFFFFFFFFFFFF2;
+        mov [rip + _lpv_keyd_rc], rax;
+        mov rdi, 0x242;                  // Linux O_CREAT | O_RDWR | O_TRUNC
+        call tkw_open;
+        cmp rax, 0;
+        jl tkw_rl_fail;
+        mov r12, rax;
+        mov rdi, r12;
+        lea rsi, [rip + tkw_pfx];
+        mov rdx, 1;
+        call lpv_keyd_report;
+        mov rbx, 2;
+        mov rdi, 17;                     // Linux pread64 from offset 0
+        mov rsi, r12;
+        lea rdx, [rip + tkw_buf];
+        mov rcx, 64;
+        xor r8, r8;
+        call lpv_sys4;
+        mov r13, rax;
+        mov rdi, r12;
+        mov rax, 3;
+        syscall;
+        lea rdi, [rip + tkw_file2];
+        mov rax, 87;
+        syscall;
+        cmp r13, 36;
+        jne tkw_rl_fail;
+        mov rbx, 3;
+        lea r10, [rip + tkw_buf];
+        lea r11, [rip + tkw_want];
+        xor rcx, rcx;
+      tkw_rl_cmp:
+        xor rax, rax;
+        mov_b rax, [r10 + rcx];
+        xor rdx, rdx;
+        mov_b rdx, [r11 + rcx];
+        cmp rax, rdx;
+        jne tkw_rl_fail;
+        add rcx, 1;
+        cmp rcx, 36;
+        jb tkw_rl_cmp;
+        xor rax, rax;
+        jmp tkw_rl_out;
+      tkw_rl_fail:
+        mov rax, rbx;
+      tkw_rl_out:
         pop r13;
         pop r12;
         pop rbx;

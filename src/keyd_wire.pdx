@@ -41,26 +41,59 @@ module KeydWire = structure {
   // Bounds on the client's waits: keyd serves one request at a time, each about a second.
   pub let LPV_KEYD_SEND_TRIES  : u64 = 1048576
   pub let LPV_KEYD_STALE_TRIES : u64 = 8
+  // The shell's pipes do not block an empty read (pipe_backend.pdx): 0 bytes before any data means
+  // the writer has not run yet, so the reader yields and tries again this many times.
+  pub let LPV_KEYD_READ_YIELDS : u64 = 65536
+
+  // Where the last keyd exchange stopped, and the raw value there (a syscall's return, or keyd's
+  // status), for lpv_keyd_report.
+  pub let LPV_KEYD_STAGE_NONE   : u64 = 0
+  pub let LPV_KEYD_STAGE_READ   : u64 = 1
+  pub let LPV_KEYD_STAGE_SEND   : u64 = 2
+  pub let LPV_KEYD_STAGE_RECV   : u64 = 3
+  pub let LPV_KEYD_STAGE_STATUS : u64 = 4
+  pub let mut _lpv_keyd_stage : u64 = uninit @align(8)
+  pub let mut _lpv_keyd_rc    : u64 = uninit @align(8)
+  pub let mut _lpv_keyd_line  : [u8; 48] = uninit @align(8)
 
   pub let mut _lpv_keyd_hdr  : u64 = uninit @align(8)
   pub let mut _lpv_keyd_rhdr : u64 = uninit @align(8)
 
+  // lpv_sys4(nr, a0, a1, a2, a3) -> the syscall's return. SYSCALL overwrites rcx with the return
+  // address, so the kernel takes the fourth argument from r10 (syscall/entry.pdx).
+  pub let lpv_sys4 : (u64, u64, u64, u64, u64) -> u64 !{mem, sysreg} @{} =
+    fn (nr: u64) (a0: u64) (a1: u64) (a2: u64) (a3: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {},
+      justification: "Moves SysV arguments into the SYSCALL convention; the callers' capabilities gate what nr does.",
+      block: {
+        mov rax, rdi;
+        mov rdi, rsi;
+        mov rsi, rdx;
+        mov rdx, rcx;
+        mov r10, r8;
+        syscall;
+        ret;
+      }
+    }
+
   // lpv_keyd_read_passphrase(fd, req_ptr) -> passphrase length, or 0
   //   The fd's first line without its newline, at most LPV_KEYD_PASS_MAX bytes, into LPV_KEYD_REQ_PASS,
-  //   and its length into LPV_KEYD_REQ_PASS_LEN. 0 on a read error or an empty line; the field past the
-  //   passphrase is zero either way.
+  //   and its length into LPV_KEYD_REQ_PASS_LEN. 0 on a read error or when nothing arrives; the field
+  //   past the passphrase is zero either way.
   pub let lpv_keyd_read_passphrase : (u64, u64) -> u64 !{mem, sysreg} @{fs} =
     fn (fd: u64) (req_ptr: u64) -> unsafe {
       effects: {mem, sysreg}, capabilities: {fs},
-      justification: "Reads to a newline, EOF or the cap, so a pipe that delivers the line in pieces, a file with or without its newline, and a typed line all give one passphrase. rbx, r12-r14 hold state across the syscalls.",
+      justification: "Reads to a newline, to EOF after data, or to the cap, so a pipe that delivers the line late or in pieces, a file with or without its newline, and a typed line all give one passphrase.",
       block: {
         push rbx;
         push r12;
         push r13;
         push r14;
+        push r15;
         mov rbx, rdi;
         mov r12, rsi;
         xor r13, r13;                    // bytes kept
+        xor r15, r15;                    // empty reads so far
 
       lpv_krp_read:
         mov rdi, rbx;
@@ -71,7 +104,7 @@ module KeydWire = structure {
         syscall;
         cmp rax, 0;
         jl lpv_krp_fail;
-        je lpv_krp_done;
+        je lpv_krp_empty;
         mov r14, r13;
         add r14, rax;                    // end of what is buffered
         mov rcx, r13;
@@ -93,9 +126,27 @@ module KeydWire = structure {
         jb lpv_krp_read;
         jmp lpv_krp_done;
 
+      lpv_krp_empty:
+        cmp r13, 0;
+        jne lpv_krp_done;                // EOF after data
+        add r15, 1;
+        cmp r15, 65536;                  // LPV_KEYD_READ_YIELDS
+        jae lpv_krp_fail;                // rax = 0: nothing arrived
+        mov rax, 24;                     // sys_sched_yield
+        syscall;
+        jmp lpv_krp_read;
+
       lpv_krp_fail:
+        mov [rip + _lpv_keyd_rc], rax;
+        mov rax, 1;                      // LPV_KEYD_STAGE_READ
+        mov [rip + _lpv_keyd_stage], rax;
         xor r13, r13;
+        jmp lpv_krp_wipe;
       lpv_krp_done:
+        xor rax, rax;                    // LPV_KEYD_STAGE_NONE
+        mov [rip + _lpv_keyd_stage], rax;
+        mov [rip + _lpv_keyd_rc], rax;
+      lpv_krp_wipe:
         mov rcx, r13;
       lpv_krp_tail:
         cmp rcx, 256;
@@ -106,6 +157,7 @@ module KeydWire = structure {
       lpv_krp_out:
         mov [r12 + 8], r13;              // LPV_KEYD_REQ_PASS_LEN
         mov rax, r13;
+        pop r15;
         pop r14;
         pop r13;
         pop r12;
@@ -123,7 +175,7 @@ module KeydWire = structure {
   pub let lpv_keyd_call : (u64, u64, u64, u64) -> u64 !{mem, sysreg} @{cap, sched} =
     fn (sidecar_ptr: u64) (op: u64) (req_ptr: u64) (reply_ptr: u64) -> unsafe {
       effects: {mem, sysreg}, capabilities: {cap, sched},
-      justification: "A TSC request id lets a reply left on the endpoint by a dead earlier client be skipped. Busy keyd answers EAGAIN, so the send yields and retries. Everything live across a syscall sits in rbx and r12-r15.",
+      justification: "A TSC request id lets a reply left on the endpoint by a dead earlier client be skipped. Busy keyd answers EAGAIN, so the send yields and retries. Each failure records its stage and raw value for lpv_keyd_report.",
       block: {
         push rbx;
         push r12;
@@ -153,36 +205,39 @@ module KeydWire = structure {
 
         xor r15, r15;
       lpv_kc_send:
-        mov rdi, [rbx + 0];              // sidecar entry 0: send slot in [15:0]
-        and rdi, 0xFFFF;
-        lea rsi, [rip + _lpv_keyd_hdr];
-        mov rdx, r13;
-        mov rcx, 384;                    // LPV_KEYD_REQ_BYTES
-        mov rax, 42;                     // sys_ipc_send
-        syscall;
+        mov rdi, 42;                     // sys_ipc_send
+        mov rsi, [rbx + 0];              // sidecar entry 0: send slot in [15:0]
+        and rsi, 0xFFFF;
+        lea rdx, [rip + _lpv_keyd_hdr];
+        mov rcx, r13;
+        mov r8, 384;                     // LPV_KEYD_REQ_BYTES
+        call lpv_sys4;
         cmp rax, 0;
         je lpv_kc_sent;
         cmp rax, 1;                      // SYS_IPC_SEND_ERR_EAGAIN
-        jne lpv_kc_ipc;
+        jne lpv_kc_send_fail;
         add r15, 1;
         cmp r15, 1048576;                // LPV_KEYD_SEND_TRIES
-        jae lpv_kc_ipc;
+        jae lpv_kc_send_fail;
         mov rax, 24;                     // sys_sched_yield
         syscall;
         jmp lpv_kc_send;
+      lpv_kc_send_fail:
+        mov r10, 2;                      // LPV_KEYD_STAGE_SEND
+        jmp lpv_kc_ipc;
 
       lpv_kc_sent:
         xor r15, r15;
       lpv_kc_recv:
-        mov rdi, [rbx + 16];             // sidecar entry 1: reply slot in [15:0]
-        and rdi, 0xFFFF;
-        lea rsi, [rip + _lpv_keyd_rhdr];
-        mov rdx, r14;
-        mov rcx, 96;                     // LPV_KEYD_REPLY_BYTES
-        mov rax, 40;                     // sys_ipc_recv
-        syscall;
+        mov rdi, 40;                     // sys_ipc_recv
+        mov rsi, [rbx + 16];             // sidecar entry 1: reply slot in [15:0]
+        and rsi, 0xFFFF;
+        lea rdx, [rip + _lpv_keyd_rhdr];
+        mov rcx, r14;
+        mov r8, 96;                      // LPV_KEYD_REPLY_BYTES
+        call lpv_sys4;
         cmp rax, 0;
-        jl lpv_kc_ipc;
+        jl lpv_kc_recv_fail;
         mov rax, [rip + _lpv_keyd_rhdr];
         and rax, 0xFF;
         mov r10, r12;
@@ -194,13 +249,25 @@ module KeydWire = structure {
         cmp rax, r10;
         jne lpv_kc_stale;
         mov rax, [r14 + 8];              // LPV_KEYD_REP_STATUS
+        mov [rip + _lpv_keyd_rc], rax;
+        xor r10, r10;                    // LPV_KEYD_STAGE_NONE
+        cmp rax, 0;
+        je lpv_kc_stage;
+        mov r10, 4;                      // LPV_KEYD_STAGE_STATUS
+      lpv_kc_stage:
+        mov [rip + _lpv_keyd_stage], r10;
         jmp lpv_kc_out;
 
       lpv_kc_stale:
         add r15, 1;
         cmp r15, 8;                      // LPV_KEYD_STALE_TRIES
         jb lpv_kc_recv;
+        mov rax, [rip + _lpv_keyd_rhdr];
+      lpv_kc_recv_fail:
+        mov r10, 3;                      // LPV_KEYD_STAGE_RECV
       lpv_kc_ipc:
+        mov [rip + _lpv_keyd_stage], r10;
+        mov [rip + _lpv_keyd_rc], rax;
         mov rax, 16;                     // LPV_KEYD_IPC
 
       lpv_kc_out:
@@ -215,6 +282,84 @@ module KeydWire = structure {
         mov rax, r15;
         pop r15;
         pop r14;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      }
+    }
+
+  // lpv_keyd_report(fd, prefix_ptr, prefix_len): writes "<prefix>: stage=<read|send|recv|status|none>
+  //   rc=0x<16 hex digits>" and a newline to fd, from the last exchange's _lpv_keyd_stage/_lpv_keyd_rc.
+  pub let lpv_keyd_report : (u64, u64, u64) -> () !{mem, sysreg} @{fs} =
+    fn (fd: u64) (prefix_ptr: u64) (prefix_len: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs},
+      justification: "The stage name and rc go out as one line, so a failed unlock or wrap names where it stopped without a debugger.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, rdi;
+        mov rdi, rbx;
+        mov rax, 1;                      // sys_write(fd, prefix_ptr, prefix_len)
+        syscall;
+
+        lea r12, [rip + _lpv_keyd_line];
+        mov rax, 0x3D6567617473203A;     // ": stage="
+        mov [r12 + 0], rax;
+        mov r13, 8;
+        mov rax, [rip + _lpv_keyd_stage];
+        mov rcx, 0x656E6F6E;             // "none"
+        mov rdx, 4;
+        cmp rax, 1;
+        jne lpv_kr_not_read;
+        mov rcx, 0x64616572;             // "read"
+      lpv_kr_not_read:
+        cmp rax, 2;
+        jne lpv_kr_not_send;
+        mov rcx, 0x646E6573;             // "send"
+      lpv_kr_not_send:
+        cmp rax, 3;
+        jne lpv_kr_not_recv;
+        mov rcx, 0x76636572;             // "recv"
+      lpv_kr_not_recv:
+        cmp rax, 4;
+        jne lpv_kr_named;
+        mov rcx, 0x737574617473;         // "status"
+        mov rdx, 6;
+      lpv_kr_named:
+        mov [r12 + r13], rcx;
+        add r13, rdx;
+        mov rax, 0x78303D637220;         // " rc=0x"
+        mov [r12 + r13], rax;
+        add r13, 6;
+
+        mov r8, [rip + _lpv_keyd_rc];
+        mov rcx, 16;
+      lpv_kr_hex:
+        mov rax, r8;
+        shr rax, 60;                     // top nibble
+        shl r8, 4;
+        cmp rax, 10;
+        jb lpv_kr_digit;
+        add rax, 87;                     // 'a' - 10
+        jmp lpv_kr_put;
+      lpv_kr_digit:
+        add rax, 48;                     // '0'
+      lpv_kr_put:
+        mov_b [r12 + r13], rax;
+        add r13, 1;
+        sub rcx, 1;
+        jne lpv_kr_hex;
+        mov rax, 10;                     // newline
+        mov_b [r12 + r13], rax;
+        add r13, 1;
+
+        mov rdi, rbx;
+        mov rsi, r12;
+        mov rdx, r13;
+        mov rax, 1;                      // sys_write
+        syscall;
         pop r13;
         pop r12;
         pop rbx;
