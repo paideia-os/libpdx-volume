@@ -1,0 +1,95 @@
+// lpv_keyd_read_passphrase: a file's first line without its newline, the rest of the read wiped;
+// an unreadable fd is length 0. Returns 0 or the failing step.
+
+module TestKeydWire = structure {
+
+  pub let tkw_path : [u8; 26] = "/tmp/lpv-keyd-wire-pw.txt\0"
+  pub let tkw_text : [u8; 13] = "hunter2\nrest\0"
+  pub let mut tkw_req : [u8; 384] = uninit @align(8)   // LPV_KEYD_REQ_BYTES
+
+  pub let test_keyd_read_passphrase : () -> u64 !{mem, sysreg} @{fs} =
+    fn () -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs},
+      justification: "Writes a scratch file with a second line, reads it back through the fd, and unlinks it; rbx carries the step and r12 the fd.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, 1;
+        lea rdi, [rip + tkw_path];
+        mov rsi, 0xC1;                   // O_CREAT | O_WRONLY | O_TRUNC
+        mov rdx, 0x1A4;
+        mov rax, 2;                      // sys_open
+        syscall;
+        cmp rax, 0;
+        jl tkw_fail;
+        mov r12, rax;
+        mov rdi, r12;
+        lea rsi, [rip + tkw_text];
+        mov rdx, 12;
+        mov rax, 1;                      // sys_write
+        syscall;
+        mov rdi, r12;
+        mov rax, 3;                      // sys_close
+        syscall;
+
+        mov rbx, 2;
+        lea rdi, [rip + tkw_path];
+        xor rsi, rsi;                    // O_RDONLY
+        xor rdx, rdx;
+        mov rax, 2;
+        syscall;
+        cmp rax, 0;
+        jl tkw_fail;
+        mov r12, rax;
+        mov rdi, r12;
+        lea rsi, [rip + tkw_req];
+        call lpv_keyd_read_passphrase;
+        mov r13, rax;
+        mov rdi, r12;
+        mov rax, 3;
+        syscall;
+        lea rdi, [rip + tkw_path];
+        mov rax, 87;                     // sys_unlink
+        syscall;
+        cmp r13, 7;
+        jne tkw_fail;
+        lea r10, [rip + tkw_req];
+        mov rax, [r10 + 8];              // LPV_KEYD_REQ_PASS_LEN
+        cmp rax, 7;
+        jne tkw_fail;
+        mov rax, [r10 + 128];            // "hunter2", then the wiped newline
+        mov r11, 0x00327265746E7568;
+        cmp rax, r11;
+        jne tkw_fail;
+        mov rax, [r10 + 136];            // "rest" is gone
+        cmp rax, 0;
+        jne tkw_fail;
+
+        mov rbx, 3;
+        mov rdi, 0xFFFFFFFFFFFFFFFF;     // no such fd
+        lea rsi, [rip + tkw_req];
+        call lpv_keyd_read_passphrase;
+        cmp rax, 0;
+        jne tkw_fail;
+        lea r10, [rip + tkw_req];
+        mov rax, [r10 + 128];
+        mov rcx, [r10 + 8];
+        or rax, rcx;
+        cmp rax, 0;
+        jne tkw_fail;
+
+        xor rax, rax;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      tkw_fail:
+        mov rax, rbx;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+}

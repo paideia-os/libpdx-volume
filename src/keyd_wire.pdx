@@ -45,11 +45,81 @@ module KeydWire = structure {
   pub let mut _lpv_keyd_hdr  : u64 = uninit @align(8)
   pub let mut _lpv_keyd_rhdr : u64 = uninit @align(8)
 
+  // lpv_keyd_read_passphrase(fd, req_ptr) -> passphrase length, or 0
+  //   The fd's first line without its newline, at most LPV_KEYD_PASS_MAX bytes, into LPV_KEYD_REQ_PASS,
+  //   and its length into LPV_KEYD_REQ_PASS_LEN. 0 on a read error or an empty line; the field past the
+  //   passphrase is zero either way.
+  pub let lpv_keyd_read_passphrase : (u64, u64) -> u64 !{mem, sysreg} @{fs} =
+    fn (fd: u64) (req_ptr: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs},
+      justification: "Reads to a newline, EOF or the cap, so a pipe that delivers the line in pieces, a file with or without its newline, and a typed line all give one passphrase. rbx, r12-r14 hold state across the syscalls.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        push r14;
+        mov rbx, rdi;
+        mov r12, rsi;
+        xor r13, r13;                    // bytes kept
+
+      lpv_krp_read:
+        mov rdi, rbx;
+        lea rsi, [r12 + r13 + 128];      // LPV_KEYD_REQ_PASS
+        mov rdx, 256;                    // LPV_KEYD_PASS_MAX
+        sub rdx, r13;
+        mov rax, 0;                      // sys_read
+        syscall;
+        cmp rax, 0;
+        jl lpv_krp_fail;
+        je lpv_krp_done;
+        mov r14, r13;
+        add r14, rax;                    // end of what is buffered
+        mov rcx, r13;
+      lpv_krp_scan:
+        cmp rcx, r14;
+        jae lpv_krp_more;
+        xor rax, rax;
+        mov_b rax, [r12 + rcx + 128];
+        cmp rax, 10;                     // newline
+        je lpv_krp_line;
+        add rcx, 1;
+        jmp lpv_krp_scan;
+      lpv_krp_line:
+        mov r13, rcx;
+        jmp lpv_krp_done;
+      lpv_krp_more:
+        mov r13, r14;
+        cmp r13, 256;                    // LPV_KEYD_PASS_MAX
+        jb lpv_krp_read;
+        jmp lpv_krp_done;
+
+      lpv_krp_fail:
+        xor r13, r13;
+      lpv_krp_done:
+        mov rcx, r13;
+      lpv_krp_tail:
+        cmp rcx, 256;
+        jae lpv_krp_out;
+        mov_b [r12 + rcx + 128], 0;
+        add rcx, 1;
+        jmp lpv_krp_tail;
+      lpv_krp_out:
+        mov [r12 + 8], r13;              // LPV_KEYD_REQ_PASS_LEN
+        mov rax, r13;
+        pop r14;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      }
+    }
+
   // lpv_keyd_call(sidecar_ptr, op, req_ptr, reply_ptr) -> LPV_KEYD_* status
   //   sidecar_ptr is the caller's two-entry _init_caps: [0] a send cap on keyd's endpoint,
   //   [1] its own reply endpoint. Stamps LPV_KEYD_REQ_ID, sends LPV_KEYD_REQ_BYTES from req_ptr,
   //   waits for the reply carrying that id into reply_ptr (LPV_KEYD_REPLY_BYTES), and zeroes the
-  //   request on every path, since it holds the passphrase.
+  //   request on every path, since it holds the passphrase. sys_ipc_recv has no timeout, so a keyd
+  //   that never answers blocks the caller (paideia-os keyd-protocol.md, Limits).
   pub let lpv_keyd_call : (u64, u64, u64, u64) -> u64 !{mem, sysreg} @{cap, sched} =
     fn (sidecar_ptr: u64) (op: u64) (req_ptr: u64) (reply_ptr: u64) -> unsafe {
       effects: {mem, sysreg}, capabilities: {cap, sched},
