@@ -3,7 +3,9 @@
 //
 // Primitives are paideia-as intrinsics reached through module-local traits: the elaborator
 // dispatches on the literal (trait, method) names at the call site. Thunk status: 0 OK,
-// -1 bad param, -2 bad length, -3 authentication failed, -4 primitive, -5 buffer too small.
+// -1 bad param, -2 bad length, -3 authentication failed, -4 primitive, -5 buffer too small,
+// -7 arena too small or misaligned. No thunk here allocates, so linking this module does not
+// pull in the runtime's bump pool.
 //
 // Not reentrant: parameter bundles and the AEAD frame live in module .bss.
 // Constant time: the cipher path branches only on public values (pointers, lba, gen, record
@@ -23,6 +25,8 @@ module PdxbCrypto = structure {
   pub let LPV_ARGON2_M_COST_KIB : u64 = 65536
   pub let LPV_ARGON2_T_COST     : u64 = 3
   pub let LPV_ARGON2_P_COST     : u64 = 1
+  // The caller's Argon2id arena: LPV_ARGON2_M_COST_KIB one-KiB blocks (paideia_crypto_argon2id_arena_bytes).
+  pub let LPV_ARGON2_ARENA_BYTES : u64 = 67108864
 
   // Status codes, band 0x0900. Numbers never move.
   pub let LPV_CRYPTO_OK                : u64 = 0
@@ -70,10 +74,6 @@ module PdxbCrypto = structure {
   pub let mut _lpv_crypto_syscall_mock_mode   : u64 = uninit @align(8)
   pub let mut _lpv_crypto_syscall_mock_gen    : u64 = uninit @align(8)
 
-  trait Argon2id {
-    fn derive(params_ptr: u64, out_ptr: u64, out_len: u64)
-      -> i64 !{crypto, mem} @{paideia.crypto};
-  }
   trait ChaCha20Poly1305 {
     fn seal(params: u64, plaintext_ptr: u64, plaintext_len: u64,
             out_ptr: u64, out_cap: u64, written_ptr: u64)
@@ -87,10 +87,21 @@ module PdxbCrypto = structure {
       -> i64 !{crypto, mem} @{paideia.crypto};
   }
 
+  // TODO(#2579 step 2): an Argon2id trait method once paideia-as lowers the arena thunk; until then
+  // this is the one place that names it (paideia-as-crypto ffi/argon2id.rs).
+  pub let pdxb_crypto_argon2id_arena_raw : (u64, u64, u64, u64, u64) -> i64 !{crypto, mem} @{paideia.crypto} =
+    fn (params_ptr: u64) (out_ptr: u64) (out_len: u64) (arena_ptr: u64) (arena_len: u64) -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "Forwards its SysV arguments unchanged to the extern-C arena thunk.",
+      block: {
+        sub rsp, 8;
+        call paideia_crypto_argon2id_derive_arena;
+        add rsp, 8;
+        ret;
+      }
+    }
+
   // The trait-call recipe is reachable only from a lambda-body call expression.
-  pub let pdxb_crypto_argon2id_raw : (u64, u64, u64) -> i64 !{crypto, mem} @{paideia.crypto} =
-    fn (params_ptr: u64, out_ptr: u64, out_len: u64) ->
-      Argon2id::derive(params_ptr, out_ptr, out_len)
 
   pub let pdxb_crypto_seal_raw : (u64, u64, u64, u64, u64, u64) -> i64 !{crypto, mem} @{paideia.crypto} =
     fn (params: u64, plaintext_ptr: u64, plaintext_len: u64,
@@ -127,15 +138,15 @@ module PdxbCrypto = structure {
   // KEK and DEK (contract §3.2).
   // ==========================================================================
 
-  // pdxb_kek_derive(passphrase_ptr, passphrase_len, salt_ptr, salt_len, out_kek_ptr) -> u64
-  //   Argon2id, RFC 9106 second option, into 32 bytes at out_kek_ptr. Argon2idParamsC is
-  //   paideia-as-crypto `ffi/mod.rs`'s. KDF_FAIL on any intrinsic error.
-  pub let pdxb_kek_derive : (u64, u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
-    fn (passphrase_ptr: u64) (passphrase_len: u64) (salt_ptr: u64) (salt_len: u64) (out_kek_ptr: u64) -> unsafe {
+  // pdxb_kek_derive(passphrase_ptr, passphrase_len, salt_ptr, salt_len, out_kek_ptr, arena_ptr) -> u64
+  //   Argon2id, RFC 9106 second option, into 32 bytes at out_kek_ptr, with its blocks in the
+  //   LPV_ARGON2_ARENA_BYTES at arena_ptr (64-byte aligned). The thunk zeroes the arena before it returns.
+  //   Argon2idParamsC is paideia-as-crypto's. KDF_FAIL on any thunk error.
+  pub let pdxb_kek_derive : (u64, u64, u64, u64, u64, u64) -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn (passphrase_ptr: u64) (passphrase_len: u64) (salt_ptr: u64) (salt_len: u64) (out_kek_ptr: u64) (arena_ptr: u64) -> unsafe {
       effects: {crypto, mem}, capabilities: {paideia.crypto},
-      justification: "Stages Argon2idParamsC in module scratch with the frozen cost profile, so every tool derives the same KEK. No secret and no AD.",
+      justification: "Stages Argon2idParamsC in module scratch with the frozen cost profile, so every caller derives the same KEK. No secret and no AD. The caller's arena keeps the 64 MiB out of the runtime's pool.",
       block: {
-        // Populate scratch struct.
         lea r11, [rip + lpv_argon2_scratch];
         mov [r11 + 0], rdi;              // password_ptr
         mov [r11 + 8], rsi;              // password_len
@@ -146,25 +157,23 @@ module PdxbCrypto = structure {
         mov [r11 + 40], rax;             // secret_len = 0
         mov [r11 + 48], rax;             // ad_ptr = NULL
         mov [r11 + 56], rax;             // ad_len = 0
-        // u32 config -- use mov_d.
         mov rax, 65536;
-        mov_d [r11 + 64], rax;           // m_cost_kib
+        mov_d [r11 + 64], rax;           // m_cost_kib = LPV_ARGON2_M_COST_KIB
         mov rax, 3;
-        mov_d [r11 + 68], rax;           // t_cost
+        mov_d [r11 + 68], rax;           // t_cost = LPV_ARGON2_T_COST
         mov rax, 1;
-        mov_d [r11 + 72], rax;           // p_cost
+        mov_d [r11 + 72], rax;           // p_cost = LPV_ARGON2_P_COST
         xor rax, rax;
         mov_d [r11 + 76], rax;           // _reserved
 
-        // Marshal for pdxb_crypto_argon2id_raw(params_ptr, out_ptr, out_len).
-        // r8 currently holds out_kek_ptr. Shuffle: params_ptr -> rdi,
-        // out_ptr -> rsi, out_len -> rdx.
-        mov rdi, r11;                    // params_ptr = &scratch
+        mov rdi, r11;                    // params
         mov rsi, r8;                     // out_ptr = out_kek_ptr
-        mov rdx, 32;                     // out_len = LPV_KEK_LEN
+        mov rdx, 32;                     // LPV_KEK_LEN
+        mov rcx, r9;                     // arena_ptr
+        mov r8, 67108864;                // LPV_ARGON2_ARENA_BYTES
 
         sub rsp, 8;                      // entry rsp%16 == 8; the callee expects 0 at the call
-        call pdxb_crypto_argon2id_raw;
+        call pdxb_crypto_argon2id_arena_raw;
         add rsp, 8;
 
         cmp rax, 0;

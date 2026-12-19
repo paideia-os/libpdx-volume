@@ -1,0 +1,154 @@
+// src/keyd_wire.pdx -- KeydWire: the volume-key service's wire protocol and its client call.
+// paideia-os design/pdxfs/keyd-protocol.md owns the protocol; these constants are its numbers.
+
+module KeydWire = structure {
+
+  pub let LPV_KEYD_VERSION      : u64 = 1
+  pub let LPV_KEYD_OP_UNLOCK    : u64 = 1      // derive + unwrap -> K_blk -> sys_dek_seal
+  pub let LPV_KEYD_OP_WRAP      : u64 = 2      // fresh DEK, salt and nonce; derive + wrap
+  pub let LPV_KEYD_OP_SCRUB     : u64 = 0x7F   // keyd to itself; never answered
+  pub let LPV_KEYD_OP_REPLY_BIT : u64 = 0x80
+
+  // One request layout for both ops; WRAP leaves the volume fields zero.
+  pub let LPV_KEYD_REQ_BYTES    : u64 = 384
+  pub let LPV_KEYD_REQ_ID       : u64 = 0      // echoed in the reply
+  pub let LPV_KEYD_REQ_PASS_LEN : u64 = 8      // 1..LPV_KEYD_PASS_MAX
+  pub let LPV_KEYD_REQ_VOL_SLOT : u64 = 16     // KIND_VOLUME slot sys_dek_seal seals against
+  pub let LPV_KEYD_REQ_UUID     : u64 = 24     // superblock [8, 24)
+  pub let LPV_KEYD_REQ_KEYSLOT  : u64 = 40     // superblock [192, 276): wrapped DEK, salt, nonce, epoch
+  pub let LPV_KEYD_REQ_PASS     : u64 = 128
+  pub let LPV_KEYD_PASS_MAX     : u64 = 256
+  pub let LPV_KEYD_KEYSLOT_BYTES : u64 = 84
+
+  pub let LPV_KEYD_REPLY_BYTES  : u64 = 96
+  pub let LPV_KEYD_REP_ID       : u64 = 0
+  pub let LPV_KEYD_REP_STATUS   : u64 = 8
+  pub let LPV_KEYD_REP_BODY     : u64 = 16     // UNLOCK: u64 row id; WRAP: superblock [192, 268)
+  pub let LPV_KEYD_WRAP_BYTES   : u64 = 76
+
+  // Reply status. Numbers never move.
+  pub let LPV_KEYD_OK         : u64 = 0
+  pub let LPV_KEYD_MALFORMED  : u64 = 1
+  pub let LPV_KEYD_DENIED     : u64 = 2        // op not granted to the caller's reply endpoint
+  pub let LPV_KEYD_NO_MEMORY  : u64 = 3        // the arena grant was refused
+  pub let LPV_KEYD_KDF        : u64 = 4
+  pub let LPV_KEYD_PASSPHRASE : u64 = 5        // the wrapped DEK did not open
+  pub let LPV_KEYD_AEAD       : u64 = 6
+  pub let LPV_KEYD_SEAL       : u64 = 7        // sys_dek_seal refused
+  pub let LPV_KEYD_NO_ENTROPY : u64 = 8
+  pub let LPV_KEYD_IPC        : u64 = 16       // client side: not sent, or no reply matched
+
+  // Bounds on the client's waits: keyd serves one request at a time, each about a second.
+  pub let LPV_KEYD_SEND_TRIES  : u64 = 1048576
+  pub let LPV_KEYD_STALE_TRIES : u64 = 8
+
+  pub let mut _lpv_keyd_hdr  : u64 = uninit @align(8)
+  pub let mut _lpv_keyd_rhdr : u64 = uninit @align(8)
+
+  // lpv_keyd_call(sidecar_ptr, op, req_ptr, reply_ptr) -> LPV_KEYD_* status
+  //   sidecar_ptr is the caller's two-entry _init_caps: [0] a send cap on keyd's endpoint,
+  //   [1] its own reply endpoint. Stamps LPV_KEYD_REQ_ID, sends LPV_KEYD_REQ_BYTES from req_ptr,
+  //   waits for the reply carrying that id into reply_ptr (LPV_KEYD_REPLY_BYTES), and zeroes the
+  //   request on every path, since it holds the passphrase.
+  pub let lpv_keyd_call : (u64, u64, u64, u64) -> u64 !{mem, sysreg} @{cap, sched} =
+    fn (sidecar_ptr: u64) (op: u64) (req_ptr: u64) (reply_ptr: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {cap, sched},
+      justification: "A TSC request id lets a reply left on the endpoint by a dead earlier client be skipped. Busy keyd answers EAGAIN, so the send yields and retries. Everything live across a syscall sits in rbx and r12-r15.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        push r14;
+        push r15;
+        mov rbx, rdi;
+        mov r12, rsi;
+        mov r13, rdx;
+        mov r14, rcx;
+
+        rdtsc;
+        shl rdx, 32;
+        or rax, rdx;
+        mov [r13 + 0], rax;              // LPV_KEYD_REQ_ID
+
+        // hdr = op | version << 8 | reply endpoint << 16 | LPV_KEYD_REQ_BYTES << 32
+        mov rax, [rbx + 24];             // sidecar entry 1 target: reply endpoint id in [15:0]
+        and rax, 0xFFFF;
+        shl rax, 16;
+        or rax, r12;
+        or rax, 0x100;                   // LPV_KEYD_VERSION
+        mov r10, 384;                    // LPV_KEYD_REQ_BYTES
+        shl r10, 32;
+        or rax, r10;
+        mov [rip + _lpv_keyd_hdr], rax;
+
+        xor r15, r15;
+      lpv_kc_send:
+        mov rdi, [rbx + 0];              // sidecar entry 0: send slot in [15:0]
+        and rdi, 0xFFFF;
+        lea rsi, [rip + _lpv_keyd_hdr];
+        mov rdx, r13;
+        mov rcx, 384;                    // LPV_KEYD_REQ_BYTES
+        mov rax, 42;                     // sys_ipc_send
+        syscall;
+        cmp rax, 0;
+        je lpv_kc_sent;
+        cmp rax, 1;                      // SYS_IPC_SEND_ERR_EAGAIN
+        jne lpv_kc_ipc;
+        add r15, 1;
+        cmp r15, 1048576;                // LPV_KEYD_SEND_TRIES
+        jae lpv_kc_ipc;
+        mov rax, 24;                     // sys_sched_yield
+        syscall;
+        jmp lpv_kc_send;
+
+      lpv_kc_sent:
+        xor r15, r15;
+      lpv_kc_recv:
+        mov rdi, [rbx + 16];             // sidecar entry 1: reply slot in [15:0]
+        and rdi, 0xFFFF;
+        lea rsi, [rip + _lpv_keyd_rhdr];
+        mov rdx, r14;
+        mov rcx, 96;                     // LPV_KEYD_REPLY_BYTES
+        mov rax, 40;                     // sys_ipc_recv
+        syscall;
+        cmp rax, 0;
+        jl lpv_kc_ipc;
+        mov rax, [rip + _lpv_keyd_rhdr];
+        and rax, 0xFF;
+        mov r10, r12;
+        or r10, 0x80;                    // LPV_KEYD_OP_REPLY_BIT
+        cmp rax, r10;
+        jne lpv_kc_stale;
+        mov rax, [r14 + 0];              // LPV_KEYD_REP_ID
+        mov r10, [r13 + 0];
+        cmp rax, r10;
+        jne lpv_kc_stale;
+        mov rax, [r14 + 8];              // LPV_KEYD_REP_STATUS
+        jmp lpv_kc_out;
+
+      lpv_kc_stale:
+        add r15, 1;
+        cmp r15, 8;                      // LPV_KEYD_STALE_TRIES
+        jb lpv_kc_recv;
+      lpv_kc_ipc:
+        mov rax, 16;                     // LPV_KEYD_IPC
+
+      lpv_kc_out:
+        mov r15, rax;
+        xor rax, rax;
+        xor rcx, rcx;
+      lpv_kc_wipe:
+        mov [r13 + rcx * 8], rax;
+        add rcx, 1;
+        cmp rcx, 48;                     // LPV_KEYD_REQ_BYTES / 8
+        jb lpv_kc_wipe;
+        mov rax, r15;
+        pop r15;
+        pop r14;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret;
+      }
+    }
+}

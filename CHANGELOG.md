@@ -1,5 +1,11 @@
 # libpdx-volume — CHANGELOG
 
+## 1.6.0 (paideia-os#2579)
+
+- `pdxb_kek_derive` takes a sixth argument, the caller's `LPV_ARGON2_ARENA_BYTES` arena, and calls paideia-as's arena thunk. The heap `Argon2id::derive` binding is gone, so no module here pulls in the runtime's bump pool. Needs `paideia_crypto_argon2id_derive_arena` in the satellite runtime.
+- `src/keyd_wire.pdx`: the volume-key service's wire constants (`LPV_KEYD_*`) and `lpv_keyd_call`, the client round trip mount.pdxfs and mkfs.pdxfs share (paideia-os `design/pdxfs/keyd-protocol.md`).
+- `tests/test_pdxb_kek_arena.pdx`: same inputs give the same KEK, the arena is left zero, and the wrap/unwrap round trip holds.
+
 ## 1.5.1 (paideia-as v0.43.4)
 
 - `pdxb_kek_derive` aligns its call to `pdxb_crypto_argon2id_raw`; paideia-as#1625 removed the wrapper's compensating push. Needs paideia-as >= 0.43.4.

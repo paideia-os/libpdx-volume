@@ -477,3 +477,7 @@ internal shape.
 - paideia-os#2730, #2734: PDXB-BLK-v1 block encrypt/decrypt (HKDF-SHA256 per-volume key, ChaCha20-Poly1305, nonce from (lba, gen), record in `pdxb_block_meta`). Sealed path needs the kernel `sys_dek_apply` modes 2/3 and fails closed until they land.
 - Not done: gen source in the authenticated block pointer and WAL enlistment (PFS-11), `keyd` deriving and sealing K_blk (#2579).
 - The ChaCha20-Poly1305 and HKDF thunks allocate from the runtime's never-freeing bump pool: about 4 KiB per block op, leaving plaintext in leaked heap. The fix is a detached in-place thunk in paideia-as.
+
+## v1.6.0
+
+- paideia-os#2579: arena-backed `pdxb_kek_derive` and the `keyd` client (`keyd_wire.pdx`).

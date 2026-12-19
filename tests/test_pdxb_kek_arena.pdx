@@ -1,0 +1,138 @@
+// pdxb_kek_derive in a caller's arena: the same inputs give the same nonzero KEK, the thunk leaves
+// the arena zero, and a DEK wrapped under that KEK opens under it and under no other.
+// Returns 0 or the failing step.
+module TestPdxbKekArena = structure {
+
+  pub let tka_pass : [u8; 14] = "correct horse\0"
+  pub let mut tka_arena : [u8; 67108864] = uninit @align(64)
+  pub let mut tka_salt  : [u64; 2] = uninit @align(8)
+  pub let mut tka_kek1  : [u64; 4] = uninit @align(8)
+  pub let mut tka_kek2  : [u64; 4] = uninit @align(8)
+  pub let mut tka_dek   : [u64; 4] = uninit @align(8)
+  pub let mut tka_out   : [u64; 4] = uninit @align(8)
+  pub let mut tka_nonce : [u64; 2] = uninit @align(8)
+  pub let mut tka_wrap  : [u64; 6] = uninit @align(8)
+
+  pub let test_pdxb_kek_arena : () -> u64 !{crypto, mem} @{paideia.crypto} =
+    fn () -> unsafe {
+      effects: {crypto, mem}, capabilities: {paideia.crypto},
+      justification: "rbx carries the step number across the library calls; its push aligns them.",
+      block: {
+        push rbx;
+        mov rax, 0x5A5A5A5A5A5A5A5A;
+        lea r10, [rip + tka_salt];
+        mov [r10 + 0], rax;
+        mov [r10 + 8], rax;
+
+        mov rbx, 1;
+        lea rdi, [rip + tka_pass];
+        mov rsi, 13;
+        lea rdx, [rip + tka_salt];
+        mov rcx, 16;
+        lea r8, [rip + tka_kek1];
+        lea r9, [rip + tka_arena];
+        call pdxb_kek_derive;
+        cmp rax, 0;
+        jne tka_fail;
+
+        mov rbx, 2;
+        lea rdi, [rip + tka_pass];
+        mov rsi, 13;
+        lea rdx, [rip + tka_salt];
+        mov rcx, 16;
+        lea r8, [rip + tka_kek2];
+        lea r9, [rip + tka_arena];
+        call pdxb_kek_derive;
+        cmp rax, 0;
+        jne tka_fail;
+
+        mov rbx, 3;
+        lea r10, [rip + tka_kek1];
+        lea r11, [rip + tka_kek2];
+        xor rcx, rcx;
+        xor rdx, rdx;
+      tka_cmp:
+        mov rax, [r10 + rcx * 8];
+        or rdx, rax;
+        mov r8, [r11 + rcx * 8];
+        cmp rax, r8;
+        jne tka_fail;
+        add rcx, 1;
+        cmp rcx, 4;
+        jb tka_cmp;
+        cmp rdx, 0;
+        je tka_fail;
+
+        mov rbx, 4;
+        lea r10, [rip + tka_arena];
+        mov r11, 8388608;                // LPV_ARGON2_ARENA_BYTES / 8
+        xor rcx, rcx;
+        xor rdx, rdx;
+      tka_zero:
+        mov rax, [r10 + rcx * 8];
+        or rdx, rax;
+        add rcx, 1;
+        cmp rcx, r11;
+        jb tka_zero;
+        cmp rdx, 0;
+        jne tka_fail;
+
+        mov rbx, 5;
+        lea r10, [rip + tka_dek];
+        mov rax, 0x1111111111111111;
+        mov [r10 + 0], rax;
+        mov [r10 + 8], rax;
+        mov [r10 + 16], rax;
+        mov [r10 + 24], rax;
+        lea r10, [rip + tka_nonce];
+        mov rax, 0x0102030405060708;
+        mov [r10 + 0], rax;
+        mov [r10 + 8], rax;
+        lea rdi, [rip + tka_kek1];
+        lea rsi, [rip + tka_dek];
+        lea rdx, [rip + tka_nonce];
+        lea rcx, [rip + tka_wrap];
+        call pdxb_dek_wrap;
+        cmp rax, 0;
+        jne tka_fail;
+
+        mov rbx, 6;
+        lea rdi, [rip + tka_kek2];
+        lea rsi, [rip + tka_wrap];
+        lea rdx, [rip + tka_nonce];
+        lea rcx, [rip + tka_out];
+        call pdxb_dek_unwrap;
+        cmp rax, 0;
+        jne tka_fail;
+        lea r10, [rip + tka_out];
+        mov rax, [r10 + 0];
+        mov r11, 0x1111111111111111;
+        cmp rax, r11;
+        jne tka_fail;
+        mov rax, [r10 + 24];
+        cmp rax, r11;
+        jne tka_fail;
+
+        mov rbx, 7;
+        lea r10, [rip + tka_kek2];
+        mov rax, [r10 + 0];
+        xor rax, 1;
+        mov [r10 + 0], rax;
+        lea rdi, [rip + tka_kek2];
+        lea rsi, [rip + tka_wrap];
+        lea rdx, [rip + tka_nonce];
+        lea rcx, [rip + tka_out];
+        call pdxb_dek_unwrap;
+        cmp rax, 0x0904;                 // LPV_CRYPTO_ERR_TAG_MISMATCH
+        jne tka_fail;
+
+        xor rax, rax;
+        pop rbx;
+        ret;
+      tka_fail:
+        mov rax, rbx;
+        pop rbx;
+        ret
+      }
+    }
+}

@@ -69,6 +69,8 @@
 #     (none exists in paideia-as v0.24.0 today) -- that function is a
 #     STUB at this landing and resolves nothing.
 #
+#   KIND_IPC_ENDPOINT      = 5 -- lpv_keyd_call sends on keyd's endpoint and receives on the caller's reply endpoint (both from its _init_caps).
+#
 #   KIND_BLOCK_DEVICE      = 0x198..0x19F band (R51, osarch-owned) --
 #     (M2) vol_kind_mint's `dev_cap` argument narrows a probed
 #     KIND_BLOCK_DEVICE into a fresh KIND_VOLUME. Not dereferenced by
