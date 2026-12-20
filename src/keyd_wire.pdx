@@ -3,7 +3,7 @@
 
 module KeydWire = structure {
 
-  pub let LPV_KEYD_VERSION      : u64 = 1
+  pub let LPV_KEYD_VERSION      : u64 = 2      // the IPC v2 header's ver: 32 bytes with two transfer words
   pub let LPV_KEYD_OP_UNLOCK    : u64 = 1      // derive + unwrap -> K_blk -> sys_dek_seal
   pub let LPV_KEYD_OP_WRAP      : u64 = 2      // fresh DEK, salt and nonce; derive + wrap
   pub let LPV_KEYD_OP_SCRUB     : u64 = 0x7F   // keyd to itself; never answered
@@ -13,7 +13,7 @@ module KeydWire = structure {
   pub let LPV_KEYD_REQ_BYTES    : u64 = 384
   pub let LPV_KEYD_REQ_ID       : u64 = 0      // echoed in the reply
   pub let LPV_KEYD_REQ_PASS_LEN : u64 = 8      // 1..LPV_KEYD_PASS_MAX
-  pub let LPV_KEYD_REQ_VOL_SLOT : u64 = 16     // KIND_VOLUME slot sys_dek_seal seals against
+  pub let LPV_KEYD_REQ_VOL_SLOT : u64 = 16     // KIND_VOLUME slot UNLOCK attaches; keyd seals against its copy
   pub let LPV_KEYD_REQ_UUID     : u64 = 24     // superblock [8, 24)
   pub let LPV_KEYD_REQ_KEYSLOT  : u64 = 40     // superblock [192, 276): wrapped DEK, salt, nonce, epoch
   pub let LPV_KEYD_REQ_PASS     : u64 = 128
@@ -29,13 +29,14 @@ module KeydWire = structure {
   // Reply status. Numbers never move.
   pub let LPV_KEYD_OK         : u64 = 0
   pub let LPV_KEYD_MALFORMED  : u64 = 1
-  pub let LPV_KEYD_DENIED     : u64 = 2        // op not granted to the caller's reply endpoint
+  pub let LPV_KEYD_DENIED     : u64 = 2        // op not granted to the badge of the caller's send cap
   pub let LPV_KEYD_NO_MEMORY  : u64 = 3        // the arena grant was refused
   pub let LPV_KEYD_KDF        : u64 = 4
   pub let LPV_KEYD_PASSPHRASE : u64 = 5        // the wrapped DEK did not open
   pub let LPV_KEYD_AEAD       : u64 = 6
   pub let LPV_KEYD_SEAL       : u64 = 7        // sys_dek_seal refused
   pub let LPV_KEYD_NO_ENTROPY : u64 = 8
+  pub let LPV_KEYD_UNBOUND    : u64 = 10       // the request's key slot does not belong to the attached volume
   pub let LPV_KEYD_IPC        : u64 = 16       // client side: not sent, or no reply matched
 
   // Bounds on the client's waits: keyd serves one request at a time, each about a second.
@@ -56,7 +57,10 @@ module KeydWire = structure {
   pub let mut _lpv_keyd_rc    : u64 = uninit @align(8)
   pub let mut _lpv_keyd_line  : [u8; 48] = uninit @align(8)
 
-  pub let mut _lpv_keyd_hdr  : u64 = uninit @align(8)
+  // The request's header: op, ver, length, then xfer[0] (the reply handle) and xfer[1] (the volume).
+  pub let LPV_KEYD_XFER_COPY  : u64 = 1        // paideia-os IPC_XFER_COPY
+  pub let LPV_KEYD_XFER_REPLY : u64 = 3        // paideia-os IPC_XFER_REPLY
+  pub let mut _lpv_keyd_hdr  : [u64; 4] = uninit @align(8)
   pub let mut _lpv_keyd_rhdr : u64 = uninit @align(8)
 
   // lpv_sys4(nr, a0, a1, a2, a3) -> the syscall's return. SYSCALL overwrites rcx with the return
@@ -193,16 +197,30 @@ module KeydWire = structure {
         or rax, rdx;
         mov [r13 + 0], rax;              // LPV_KEYD_REQ_ID
 
-        // hdr = op | version << 8 | reply endpoint << 16 | LPV_KEYD_REQ_BYTES << 32
-        mov rax, [rbx + 24];             // sidecar entry 1 target: reply endpoint id in [15:0]
-        and rax, 0xFFFF;
-        shl rax, 16;
-        or rax, r12;
-        or rax, 0x100;                   // LPV_KEYD_VERSION
+        // hdr = op | LPV_KEYD_VERSION << 8 | LPV_KEYD_REQ_BYTES << 32; xfer[0] hands keyd a reply handle
+        lea r11, [rip + _lpv_keyd_hdr];
+        mov rax, r12;
+        or rax, 0x200;                   // LPV_KEYD_VERSION
         mov r10, 384;                    // LPV_KEYD_REQ_BYTES
         shl r10, 32;
         or rax, r10;
-        mov [rip + _lpv_keyd_hdr], rax;
+        mov [r11 + 0], rax;
+        mov rax, [rbx + 16];             // sidecar entry 1: reply slot in [15:0]
+        and rax, 0xFFFF;
+        or rax, 0x30000;                 // LPV_KEYD_XFER_REPLY << 16
+        mov [r11 + 8], rax;
+        xor rax, rax;
+        cmp r12, 1;                      // LPV_KEYD_OP_UNLOCK: keyd binds the key slot to this volume
+        jne lpv_kc_vol;
+        mov rax, [r13 + 16];             // LPV_KEYD_REQ_VOL_SLOT
+        and rax, 0xFFFF;
+        cmp rax, 0;
+        je lpv_kc_vol;
+        or rax, 0x10000;                 // LPV_KEYD_XFER_COPY << 16
+      lpv_kc_vol:
+        mov [r11 + 16], rax;
+        xor rax, rax;
+        mov [r11 + 24], rax;
 
         xor r15, r15;
       lpv_kc_send:

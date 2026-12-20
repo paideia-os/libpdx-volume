@@ -1,5 +1,10 @@
 # libpdx-volume — CHANGELOG
 
+## 1.7.0 (paideia-os per-task-cspace step 4)
+
+- `lpv_keyd_call` sends the 32-byte IPC v2 header (`LPV_KEYD_VERSION` 2): xfer[0] hands keyd a reply handle on the caller's reply slot, and UNLOCK's xfer[1] copies `LPV_KEYD_REQ_VOL_SLOT` so keyd binds the key slot to that volume.
+- `LPV_KEYD_UNBOUND` (10): the request's key slot does not belong to the attached volume.
+
 ## 1.6.0 (paideia-os#2579)
 
 - `pdxb_kek_derive` takes a sixth argument, the caller's `LPV_ARGON2_ARENA_BYTES` arena, and calls paideia-as's arena thunk. The heap `Argon2id::derive` binding is gone, so no module here pulls in the runtime's bump pool. Needs `paideia_crypto_argon2id_derive_arena` in the satellite runtime.
