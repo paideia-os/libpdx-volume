@@ -49,8 +49,7 @@ module PdxbCrypto = structure {
   pub let LPV_BLK_KDF_INFO_BYTES  : u64 = 24   // label[16] || LE64(epoch)
   pub let LPV_HKDF_EXTRACT_EXPAND : u64 = 2    // paideia-as HKDF_MODE_EXTRACT_AND_EXPAND
 
-  // sys_dek_apply (sysno 137) v2 seals and opens PDXB-BLK-v1 frames; modes 0/1 (v1 nonce) are retired.
-  pub let LPV_SYSNO_DEK_APPLY   : u64 = 137
+  // sys_dek_apply (KernelIface SYS_DEK_APPLY) v2 seals and opens PDXB-BLK-v1 frames; modes 0/1 (v1 nonce) are retired.
   pub let LPV_DEK_APPLY_ENCRYPT : u64 = 2
   pub let LPV_DEK_APPLY_DECRYPT : u64 = 3
   pub let LPV_BLOCK_FRAME_BYTES : u64 = 4112   // block[4096] || tag[16]
@@ -664,7 +663,7 @@ module PdxbCrypto = structure {
         jne lpv_cr_da_mock;
         mov r10, rcx;
         mov r9, r8;
-        mov rax, 137;                    // LPV_SYSNO_DEK_APPLY
+        mov rax, SYS_DEK_APPLY;
         syscall;
         jmp lpv_cr_da_map;
 

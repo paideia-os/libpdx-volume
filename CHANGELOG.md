@@ -1,5 +1,9 @@
 # libpdx-volume — CHANGELOG
 
+## 1.9.0 (paideia-os#2814)
+
+- Syscall numbers come from `KernelIface`: `LPV_SYSNO_DEK_APPLY` and `LPV_SYSNO_VOL_MINT` are gone, and `keyd_wire`'s raw sysnos and `SYS_IPC_SEND_ERR_EAGAIN` are names. Values are unchanged. A link of `pdxb_crypto`, `vol_kind` or `keyd_wire` needs `kernel_iface.o`.
+
 ## 1.8.0 (paideia-os#2814, #2917)
 
 - `KIND_VOLUME`, `KIND_VOLUME_SNAPSHOT` and `KIND_PDXFS_MOUNT_TABLE` come from paideia-os's `KernelIface`; the local copies and `LPV_MTS_KIND_PDXFS_MOUNT_TABLE` are gone. The local `KIND_VOLUME_SNAPSHOT` was 0x1A1, the kernel's `KIND_BLOCK_CACHE`; nothing read it. Needs `kernel_iface.o` in the image's link.

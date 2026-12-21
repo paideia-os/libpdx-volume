@@ -14,7 +14,7 @@
 // probed KIND_BLOCK_DEVICE has a valid PDXB superblock but no
 // KIND_VOLUME was minted for it at boot (the hot-plug case). PFS-09
 // LANDED THE REAL BODY: it marshals a 64-byte VolumeDescriptor into
-// `_lpv_vk_desc_scratch`, issues sys_vol_mint (sysno 135, see
+// `_lpv_vk_desc_scratch`, issues sys_vol_mint (SYS_VOL_MINT, see
 // design/pdxfs/sys-vol-mint-abi.md and
 // src/kernel/core/syscall/sys_vol_mint_body.pdx in paideia-os), and
 // unpacks the (cap_handle << 2) | status return.
@@ -146,8 +146,7 @@ module VolKind = structure {
   pub let LPV_MINT_ERR_OUT_OF_ROWS : u64 = 0x0E03
   pub let LPV_MINT_ERR_DENIED  : u64 = 0x0E04
 
-  // --- Kernel sys_vol_mint ABI constants (sysno 135, PFS-09). ---
-  pub let LPV_SYSNO_VOL_MINT   : u64 = 135
+  // --- Kernel sys_vol_mint ABI constants (KernelIface SYS_VOL_MINT, PFS-09). ---
   pub let LPV_VOL_DESC_BYTES   : u64 = 64
   pub let LPV_VOL_DESC_MAGIC   : u64 = 0x56584450    // "PDXV" LE u32
   pub let LPV_VOL_DESC_VERSION : u64 = 1
@@ -171,7 +170,7 @@ module VolKind = structure {
   // --- Test-harness mock gate for vol_kind_mint. ---
   //
   // When _lpv_vk_syscall_mock_enable == 0 (the default), vol_kind_mint
-  // issues a real `syscall` instruction with rax=LPV_SYSNO_VOL_MINT
+  // issues a real `syscall` instruction with rax=SYS_VOL_MINT
   // and reads the kernel's return from rax.  When set to 1 by a test
   // driver, vol_kind_mint SKIPS the syscall and reads
   // _lpv_vk_syscall_mock_rax instead, letting the test exercise the
@@ -204,7 +203,7 @@ module VolKind = structure {
   //
   // PFS-09 (paideia-os#2576) real body.  Marshals a 64-byte
   // VolumeDescriptor into _lpv_vk_desc_scratch, issues
-  // syscall(LPV_SYSNO_VOL_MINT=135, &scratch, 64), and unpacks the
+  // syscall(SYS_VOL_MINT, &scratch, 64), and unpacks the
   // kernel's packed return.
   //
   // Descriptor layout (see design/pdxfs/sys-vol-mint-abi.md §2.1 and
@@ -323,7 +322,7 @@ module VolKind = structure {
         //   kernel's dispatch sees rsi=desc_va, rdx=desc_len after the
         //   entry.pdx SysV left-rotate (L98-102); kernel's shim then
         //   shuffles into its own (rdi, rsi) contract.
-        mov rax, 135;                    // LPV_SYSNO_VOL_MINT
+        mov rax, SYS_VOL_MINT;
         mov rdi, r12;                    // &_lpv_vk_desc_scratch
         mov rsi, 64;                     // LPV_VOL_DESC_BYTES
         syscall;

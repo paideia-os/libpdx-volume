@@ -104,7 +104,7 @@ module KeydWire = structure {
         lea rsi, [r12 + r13 + 128];      // LPV_KEYD_REQ_PASS
         mov rdx, 256;                    // LPV_KEYD_PASS_MAX
         sub rdx, r13;
-        mov rax, 0;                      // sys_read
+        mov rax, SYS_READ;
         syscall;
         cmp rax, 0;
         jl lpv_krp_fail;
@@ -137,7 +137,7 @@ module KeydWire = structure {
         add r15, 1;
         cmp r15, 65536;                  // LPV_KEYD_READ_YIELDS
         jae lpv_krp_fail;                // rax = 0: nothing arrived
-        mov rax, 24;                     // sys_sched_yield
+        mov rax, SYS_SCHED_YIELD;
         syscall;
         jmp lpv_krp_read;
 
@@ -224,7 +224,7 @@ module KeydWire = structure {
 
         xor r15, r15;
       lpv_kc_send:
-        mov rdi, 42;                     // sys_ipc_send
+        mov rdi, SYS_IPC_SEND;
         mov rsi, [rbx + 0];              // sidecar entry 0: send slot in [15:0]
         and rsi, 0xFFFF;
         lea rdx, [rip + _lpv_keyd_hdr];
@@ -233,12 +233,13 @@ module KeydWire = structure {
         call lpv_sys4;
         cmp rax, 0;
         je lpv_kc_sent;
-        cmp rax, 1;                      // SYS_IPC_SEND_ERR_EAGAIN
+        mov r10, SYS_IPC_SEND_ERR_EAGAIN;
+        cmp rax, r10;
         jne lpv_kc_send_fail;
         add r15, 1;
         cmp r15, 1048576;                // LPV_KEYD_SEND_TRIES
         jae lpv_kc_send_fail;
-        mov rax, 24;                     // sys_sched_yield
+        mov rax, SYS_SCHED_YIELD;
         syscall;
         jmp lpv_kc_send;
       lpv_kc_send_fail:
@@ -248,7 +249,7 @@ module KeydWire = structure {
       lpv_kc_sent:
         xor r15, r15;
       lpv_kc_recv:
-        mov rdi, 40;                     // sys_ipc_recv
+        mov rdi, SYS_IPC_RECV;
         mov rsi, [rbx + 16];             // sidecar entry 1: reply slot in [15:0]
         and rsi, 0xFFFF;
         lea rdx, [rip + _lpv_keyd_rhdr];
@@ -320,7 +321,7 @@ module KeydWire = structure {
         push r13;
         mov rbx, rdi;
         mov rdi, rbx;
-        mov rax, 1;                      // sys_write(fd, prefix_ptr, prefix_len)
+        mov rax, SYS_WRITE;              // (fd, prefix_ptr, prefix_len)
         syscall;
 
         lea r12, [rip + _lpv_keyd_line];
@@ -377,7 +378,7 @@ module KeydWire = structure {
         mov rdi, rbx;
         mov rsi, r12;
         mov rdx, r13;
-        mov rax, 1;                      // sys_write
+        mov rax, SYS_WRITE;
         syscall;
         pop r13;
         pop r12;

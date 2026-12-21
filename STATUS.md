@@ -481,6 +481,10 @@ internal shape.
 
 - paideia-os#2579: arena-backed `pdxb_kek_derive`, the `keyd` client (`keyd_wire.pdx`) and `lpv_keyd_read_passphrase`; `keyd` derives and seals K_blk. Every crypto thunk is allocation-free since paideia-as 0.43.6.
 
+## v1.9.0
+
+- paideia-os#2814: syscall numbers come from `KernelIface`; no local copy of the kernel interface is left.
+
 ## v1.8.0
 
 - paideia-os#2814: the kind tags come from `KernelIface`; the wrong local `KIND_VOLUME_SNAPSHOT` is gone (#2917).
