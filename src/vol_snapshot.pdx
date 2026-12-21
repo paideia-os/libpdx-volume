@@ -125,11 +125,6 @@
 
 module VolSnapshot = structure {
 
-  // KIND_VOLUME_SNAPSHOT = 0x1A1 (neighbor of KIND_VOLUME=0x1A0). This
-  // is the FINAL ordinal main should stamp into kind_volume_snapshot.pdx
-  // (paideia-os follow-up) so this library's own constant survives.
-  pub let KIND_VOLUME_SNAPSHOT : u64 = 0x1A1
-
   // Right bits (mirrored across the follow-up kernel file). Placed in
   // the 0x001..0x400 band matching KIND_VOLUME's own convention.
   pub let R_VSNAP_READ    : u64 = 0x001

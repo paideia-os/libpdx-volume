@@ -67,10 +67,6 @@
 
 module MountTable = structure {
 
-  // KIND_PDXFS_MOUNT_TABLE = 0x1A5, per kind_pdxfs_mount_table.pdx
-  // (paideia-os) `pub let KIND_PDXFS_MOUNT_TABLE : u64 = 0x1A5`.
-  pub let KIND_PDXFS_MOUNT_TABLE : u64 = 0x1A5
-
   // On-wire row size (kind_pdxfs_mount_table.pdx `PMT_ROW_BYTES : u64 = 64`).
   pub let LPV_PMT_ROW_BYTES : u64 = 64
 
@@ -143,7 +139,7 @@ module MountTable = structure {
         mov rcx, rax;
         mov rdx, 0xFFFF;
         and rcx, rdx;
-        mov r11, 0x1A5;                  // staged per encoder-gap note above
+        mov r11, KIND_PDXFS_MOUNT_TABLE;  // KernelIface
         cmp rcx, r11;
         jne lpv_mtr_bad_magic;
 

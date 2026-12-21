@@ -109,8 +109,8 @@
 # see the KIND boundary this library will START typing against once
 # kernel-side landings close each blocker.
 #
-#   KIND_VOLUME_SNAPSHOT   = 0x1A1  (M3-001 #25, NOT YET LANDED in
-#     paideia-os -- follow-up filed). Client-side helpers in
+#   KIND_VOLUME_SNAPSHOT   (KernelIface; mint not reachable from ring 3).
+#     Client-side helpers in
 #     src/vol_snapshot.pdx take opaque cap-slot integers and either
 #     stub (vol_snapshot_mint, pdxb_snap_create -- kernel side missing)
 #     or validate + passthrough (vol_snapshot_narrow -- same discipline

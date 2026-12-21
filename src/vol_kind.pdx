@@ -114,10 +114,6 @@
 
 module VolKind = structure {
 
-  // KIND_VOLUME = 0x1A0, per src/kernel/core/cap/kind_volume.pdx
-  // (paideia-os) SECTION line `pub let KIND_VOLUME : u64 = 0x1A0`.
-  pub let KIND_VOLUME : u64 = 0x1A0
-
   // Legacy sentinel kept for v1.1.x API compatibility -- the
   // vol_kind_mint_elevate stub (still blocked on libpdx-elevate) and
   // any pre-PFS-09 external caller that imported this symbol by name.

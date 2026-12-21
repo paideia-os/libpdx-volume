@@ -1,5 +1,9 @@
 # libpdx-volume — CHANGELOG
 
+## 1.8.0 (paideia-os#2814, #2917)
+
+- `KIND_VOLUME`, `KIND_VOLUME_SNAPSHOT` and `KIND_PDXFS_MOUNT_TABLE` come from paideia-os's `KernelIface`; the local copies and `LPV_MTS_KIND_PDXFS_MOUNT_TABLE` are gone. The local `KIND_VOLUME_SNAPSHOT` was 0x1A1, the kernel's `KIND_BLOCK_CACHE`; nothing read it. Needs `kernel_iface.o` in the image's link.
+
 ## 1.7.0 (paideia-os per-task-cspace step 4)
 
 - `lpv_keyd_call` sends the 32-byte IPC v2 header (`LPV_KEYD_VERSION` 2): xfer[0] hands keyd a reply handle on the caller's reply slot, and UNLOCK's xfer[1] copies `LPV_KEYD_REQ_VOL_SLOT` so keyd binds the key slot to that volume.

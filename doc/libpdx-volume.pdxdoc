@@ -360,8 +360,7 @@ Full contracts in each module's own header + `design/architecture.md`
   MTS, PDXB, SIGN, VER, SNAP, QUOTA, CRYPTO, ORDER, STUB bands);
   `lpv_strerror(code, out, cap)` scaffold (bindings landed; dispatch
   table follow-up).
-- **`src/vol_snapshot.pdx`** — `KIND_VOLUME_SNAPSHOT = 0x1A1`;
-  `vol_snapshot_narrow` real body (validate + passthrough);
+- **`src/vol_snapshot.pdx`** — `vol_snapshot_narrow` real body (validate + passthrough);
   `vol_snapshot_mint` / `pdxb_snap_create` / `snap_chain_walk` stubs;
   `snap_record_parse` real body over the 96-byte metadata record.
 - **`src/pdxb_quota.pdx`** — `PDXQ_MAGIC = 0x50445851`; wire format

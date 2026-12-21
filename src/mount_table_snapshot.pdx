@@ -117,13 +117,6 @@
 
 module MountTableSnapshot = structure {
 
-  // Mirrors MountTable::KIND_PDXFS_MOUNT_TABLE (0x1A5) -- duplicated
-  // rather than cross-module-referenced because this codebase has no
-  // precedent for a `pub let` cross-module numeric reference (see
-  // pdxb_superblock.pdx's own header note on the same point, inherited
-  // from the M1 landing).
-  pub let LPV_MTS_KIND_PDXFS_MOUNT_TABLE : u64 = 0x1A5
-
   // --- Status codes. Deliberately share numeric values with
   // MountTable::LPV_MTR_OK / LPV_MTR_ERR_BAD_MAGIC / LPV_MTR_ERR_ROW_DEAD
   // (see module header). ---
@@ -167,7 +160,7 @@ module MountTableSnapshot = structure {
         mov r8, [rdi + 0];                // header0
         mov r9, r8;
         and r9, 0xFFFF;
-        mov r11, 0x1A5;                   // staged per encoder-gap note
+        mov r11, KIND_PDXFS_MOUNT_TABLE;  // KernelIface
         cmp r9, r11;
         jne lpv_mts_bad_magic;
 
